@@ -321,6 +321,16 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
                 self.prefill_plan_limit,
                 num_tokens=cm.num_actual_tokens,
                 cache_group=tuple(self.layer_names),
+                seq_lens_cpu=(
+                    (
+                        cm.seq_lens_cpu_upper_bound[: cm.num_reqs].tolist()
+                        if cm.seq_lens_cpu_upper_bound is not None
+                        else cm.seq_lens[: cm.num_reqs].cpu().tolist()
+                    )
+                    if is_prefill
+                    else None
+                ),
+                num_decode_tokens=num_decode_tokens if is_prefill else 0,
                 workspace_buffer=current_workspace_manager().get_persistent(
                     "qsa_nvfp4_primts_workspace",
                     (self._primts_ws_bytes,),
@@ -408,6 +418,10 @@ class Qwen4ExpQSABackend(AttentionBackend):
     @classmethod
     def supports_kv_connector(cls) -> bool:
         return False
+
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
 
 
 class Qwen4ExpQSAHiSparseBackend(Qwen4ExpQSABackend):

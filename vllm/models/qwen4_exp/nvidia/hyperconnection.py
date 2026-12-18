@@ -125,9 +125,8 @@ class GatedResidual(nn.Module):
                 and weight.dtype == torch.bfloat16
                 and current_platform.has_device_capability(90)
             )
-            self._use_hc_down_silu_sm100 = (
-                not envs.VLLM_BATCH_INVARIANT
-                and hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
+            self._use_hc_down_silu_sm100 = hc_down_silu_sm100_supported(
+                weight, self.hc_lowrank, self.hc_count
             )
             self._use_hc_down_silu_triton = (
                 not envs.VLLM_BATCH_INVARIANT
@@ -163,8 +162,8 @@ class GatedResidual(nn.Module):
         self._use_hc_up_gate_mix_small_m = not batch_invariant and (
             hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
         )
-        self._use_hc_up_gate_mix_tcgen05 = not batch_invariant and (
-            hc_up_gate_mix_tcgen05_supported(w_up, self.hc_count)
+        self._use_hc_up_gate_mix_tcgen05 = hc_up_gate_mix_tcgen05_supported(
+            w_up, self.hc_count
         )
         self._use_hc_up_gate_mix_triton = not batch_invariant and (
             hc_up_gate_mix_triton_supported(w_up, self.hc_count)
@@ -202,6 +201,12 @@ class GatedResidual(nn.Module):
         use_sm100 = self._use_hc_down_silu_sm100 and isinstance(
             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
         )
+        if use_sm100 and envs.VLLM_BATCH_INVARIANT:
+            from .ops.bi_hc_down_silu_cuda import bi_hc_down_silu_sm100
+
+            return bi_hc_down_silu_sm100(
+                xn, self.input_mix_weight_down_block_inject.weight
+            )
         if use_sm100 and num_tokens >= self._sm100_down_min_m:
             return hc_down_silu_sm100(
                 xn, self.input_mix_weight_down_block_inject.weight
@@ -245,7 +250,7 @@ class GatedResidual(nn.Module):
         sm80 = current_platform.is_device_capability_family(80)
 
         if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
-            if num_tokens <= 32:
+            if not envs.VLLM_BATCH_INVARIANT and num_tokens <= 32:
                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
 
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)

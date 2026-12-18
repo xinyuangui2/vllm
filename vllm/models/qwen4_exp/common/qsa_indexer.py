@@ -848,6 +848,10 @@ class QSAIndexerBackend(AttentionBackend):
         # QSA pages are packed beside the main KV pages within each block.
         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
 
 class _QSAIndexerCache(nn.Module, AttentionLayerBase):
     supports_dcp = False

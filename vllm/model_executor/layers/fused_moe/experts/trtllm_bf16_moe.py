@@ -279,11 +279,92 @@ class TrtLlmBf16ExpertsModular(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsModular)
         output.copy_(result[0] if isinstance(result, list) else result)
 
 
+
+
+from vllm.triton_utils import tl, triton as _bi_triton
+
+
+@_bi_triton.jit
+def _bi_trtllm_moe_finalize_kernel(
+    gemm2_ptr,
+    weights_ptr,
+    perm_idx_ptr,
+    out_ptr,
+    stride_g2_row,
+    stride_w_tok,
+    stride_w_k,
+    stride_p_tok,
+    stride_p_k,
+    stride_o_tok,
+    H: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1)
+    offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask_h = offs_h < H
+
+    acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    for k in tl.static_range(0, TOP_K):
+        p_idx = tl.load(perm_idx_ptr + tok * stride_p_tok + k * stride_p_k).to(tl.int64)
+        valid = p_idx >= 0
+        safe_p = tl.where(valid, p_idx, 0)
+        w = tl.load(weights_ptr + tok * stride_w_tok + k * stride_w_k, mask=valid, other=0.0).to(tl.float32)
+        val = tl.load(
+            gemm2_ptr + safe_p * stride_g2_row + offs_h,
+            mask=mask_h & valid,
+            other=0.0,
+        ).to(tl.float32)
+        acc += w * val
+
+    tl.store(out_ptr + tok * stride_o_tok + offs_h, acc.to(out_ptr.dtype.element_ty), mask=mask_h)
+
+
+def bi_trtllm_moe_finalize(
+    gemm2_permuted: torch.Tensor,
+    expert_weights: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Batch-invariant fixed-order (k=0..top_k-1) FP32 reduction for unfinalized TRT-LLM MoE."""
+    num_tokens, top_k = expert_weights.shape
+    H = gemm2_permuted.shape[-1]
+    if out is None:
+        out = torch.empty((num_tokens, H), dtype=gemm2_permuted.dtype, device=gemm2_permuted.device)
+    if num_tokens == 0:
+        return out
+    assert gemm2_permuted.stride(-1) == 1 and out.stride(-1) == 1
+    BLOCK_H = 256
+    grid = (num_tokens, (H + BLOCK_H - 1) // BLOCK_H)
+    _bi_trtllm_moe_finalize_kernel[grid](
+        gemm2_permuted,
+        expert_weights,
+        expanded_idx_to_permuted_idx,
+        out,
+        gemm2_permuted.stride(0),
+        expert_weights.stride(0),
+        expert_weights.stride(1),
+        expanded_idx_to_permuted_idx.stride(0),
+        expanded_idx_to_permuted_idx.stride(1),
+        out.stride(0),
+        H=H,
+        TOP_K=top_k,
+        BLOCK_H=BLOCK_H,
+        num_warps=4,
+    )
+    return out
+
+
 class TrtLlmBf16ExpertsMonolithic(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsMonolithic):
     """BF16 unquantized TRTLLM-Gen MoE kernels. Supports monolithic interface."""
 
     @staticmethod
     def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        return True
+
+    @staticmethod
+    def _supports_batch_invariance() -> bool:
         return True
 
     @staticmethod
@@ -337,7 +418,11 @@ class TrtLlmBf16ExpertsMonolithic(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsMonol
         hooked = self._uses_post_gemm2_hook(num_tokens)
         # The runner divides by the token count on the host, so an idle rank's
         # dummy 0-token forward has to keep the finalized (empty) form.
-        defer = hooked or self.moe_config.should_defer_moe_finalize(num_tokens)
+        import vllm.envs as _vllm_envs
+        is_bi = bool(_vllm_envs.VLLM_BATCH_INVARIANT)
+        defer = hooked or ((not is_bi) and self.moe_config.should_defer_moe_finalize(num_tokens))
+        bi_finalize = is_bi and (not defer) and (num_tokens > 0)
+        do_fi_finalize = (not defer) and (not bi_finalize)
 
         flashinfer_output = flashinfer.fused_moe.trtllm_bf16_moe(
             routing_logits=router_logits,
@@ -355,17 +440,23 @@ class TrtLlmBf16ExpertsMonolithic(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsMonol
             routed_scaling_factor=routed_scaling_factor,
             routing_method_type=self.routing_method_type,
             activation_type=activation_to_flashinfer_int(activation),
-            tune_max_num_tokens=fi_moe_largest_bucket(self.moe_config),
+            tune_max_num_tokens=16384 if is_bi else fi_moe_largest_bucket(self.moe_config),
             routing_replay_out=routing_replay_out,
-            do_finalize=not defer,
+            do_finalize=do_fi_finalize,
             **self.gemm1_activation_params,
         )
         routed_output = convert_flashinfer_moe_output(
             flashinfer_output,
-            do_finalize=not defer,
+            do_finalize=do_fi_finalize,
             num_tokens=num_tokens,
             top_k=self.topk,
         )
+        if bi_finalize:
+            return bi_trtllm_moe_finalize(
+                routed_output.gemm2_permuted,
+                routed_output.expert_weights,
+                routed_output.expanded_idx_to_permuted_idx,
+            )
         if hooked:
             return self._run_post_gemm2_hook(routed_output)
         return routed_output

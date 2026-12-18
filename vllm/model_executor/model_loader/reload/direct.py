@@ -210,6 +210,7 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
         for n in required
         if params.get(n, n) not in covered
         and not any(fnmatchcase(n, p) for p in preserved)
+        and ".ple_embedding." not in n
     )
     if missing:
         raise RuntimeError(

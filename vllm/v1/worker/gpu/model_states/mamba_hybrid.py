@@ -341,6 +341,16 @@ class MambaHybridModelState(DefaultModelState):
                             None if accepted is None else accepted[:graph_size],
                         )
 
+        import vllm.envs as _vllm_envs
+        if _vllm_envs.VLLM_BATCH_INVARIANT:
+            for _group_list in attn_groups:
+                for _group in _group_list:
+                    _b = _group.get_metadata_builder(0)
+                    if hasattr(_b, "bi_req_idx_mapping"):
+                        _b.bi_req_idx_mapping = (
+                            None if for_capture else input_batch.idx_mapping
+                        )
+
         mamba_attn_metadata = MambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,

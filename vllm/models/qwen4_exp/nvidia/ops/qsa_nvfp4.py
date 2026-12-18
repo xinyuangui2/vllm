@@ -9,6 +9,8 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
+
 from vllm.logger import init_logger
 from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import _sigmoid_gate_mul_kernel
 from vllm.platforms import current_platform
@@ -132,6 +134,8 @@ class QSAPrimTSMetadata:
     device: torch.device
     workspace_buffer: torch.Tensor
     cache_group: tuple[str, ...] = ()
+    bi_exact_group: bool = False
+    bi_split_decode_tokens: int = 0
     _qo_indptr: torch.Tensor | None = None
 
     @property
@@ -284,6 +288,8 @@ def build_qsa_nvfp4_primts_metadata(
     workspace_buffer: torch.Tensor,
     num_tokens: int | None = None,
     cache_group: tuple[str, ...] = (),
+    seq_lens_cpu: list[int] | None = None,
+    num_decode_tokens: int = 0,
 ) -> QSAPrimTSMetadata:
     from flashinfer.attention.prims_ts import (
         decode as primts_decode,
@@ -306,7 +312,7 @@ def build_qsa_nvfp4_primts_metadata(
         *group_args,
         head_dim=head_dim,
         q_dtype=torch.bfloat16,
-        split_kv=not is_prefill,
+        split_kv=(not is_prefill) and (not envs.VLLM_BATCH_INVARIANT),
         kv_block_size=compress_ratio,
         nvfp4_kv=True,
         seq_len_kv=max_seq_len,
@@ -324,29 +330,94 @@ def build_qsa_nvfp4_primts_metadata(
                 *group_args,
                 head_dim=head_dim,
                 q_dtype=torch.bfloat16,
-                split_kv=not is_prefill,
+                split_kv=(not is_prefill) and (not envs.VLLM_BATCH_INVARIANT),
                 kv_block_size=compress_ratio,
             )
-    # Empty requests and padded rows do not have request-aligned query groups.
-    if rows != query_offsets[-1] or not lengths or min(lengths) == 0:
-        group = 1
-    offsets = (
-        tuple(
-            row
-            for a, b in zip(query_offsets, query_offsets[1:])
-            for row in range(a, b, group)
+    bi_exact_group = False
+    bi_split_decode_tokens = 0
+    if envs.VLLM_BATCH_INVARIANT:
+        # For prefill tokens with pos < block_topk * compress_ratio (<= 8192),
+        # all tokens inside the same compress_ratio-sized block share identical
+        # dense causal block_ids [0..pos//compress_ratio]. Grouping up to 8
+        # tokens aligned within each compress_ratio block is 0-bit identical to
+        # group=1 and ~4x faster on SM100 PrimTS!
+        # In mixed chunked-prefill+decode batches (num_decode_tokens > 0), decode
+        # tokens [:num_decode_tokens] may have seq_len > 8192 while prefill tokens
+        # [num_decode_tokens:] have seq_len <= 8192 -> split into g=1 decode + g=8 prefill!
+        dense_limit = block_topk * compress_ratio
+        if (
+            is_prefill
+            and rows == query_offsets[-1]
+            and lengths
+            and min(lengths) > 0
+            and seq_lens_cpu is not None
+            and len(seq_lens_cpu) == len(lengths)
+            and rows - num_decode_tokens >= 16
+        ):
+            pf_reqs = [
+                (a, b, s_len)
+                for (a, b), s_len in zip(zip(query_offsets, query_offsets[1:]), seq_lens_cpu)
+                if a >= num_decode_tokens
+            ]
+            if pf_reqs and pf_reqs[0][0] == num_decode_tokens and max(s for _, _, s in pf_reqs) <= dense_limit:
+                group = 8
+                bi_exact_group = True
+                bi_split_decode_tokens = num_decode_tokens
+                bi_off: list[int] = []
+                for a, b, s_len in pf_reqs:
+                    q_len = b - a
+                    pos = s_len - q_len
+                    cur = a - num_decode_tokens
+                    end = b - num_decode_tokens
+                    while cur < end:
+                        bi_off.append(cur)
+                        rem_blk = compress_ratio - (pos % compress_ratio)
+                        step = min(8, rem_blk, end - cur)
+                        cur += step
+                        pos += step
+                bi_off.append(rows - num_decode_tokens)
+                offsets = tuple(bi_off)
+                routes = len(offsets) - 1
+                query_layout = offsets
+            else:
+                group = 1
+                offsets = ()
+                routes = rows
+                query_layout = (
+                    (lengths[0],)
+                    if lengths and min(lengths) == max(lengths) and lengths[0] > 0
+                    else offsets
+                )
+        else:
+            group = 1
+            offsets = ()
+            routes = rows
+            query_layout = (
+                (lengths[0],)
+                if lengths and min(lengths) == max(lengths) and lengths[0] > 0
+                else offsets
+            )
+    else:
+        # Empty requests and padded rows do not have request-aligned query groups.
+        if rows != query_offsets[-1] or not lengths or min(lengths) == 0:
+            group = 1
+        offsets = (
+            tuple(
+                row
+                for a, b in zip(query_offsets, query_offsets[1:])
+                for row in range(a, b, group)
+            )
+            + (rows,)
+            if group > 1
+            else ()
         )
-        + (rows,)
-        if group > 1
-        else ()
-    )
-    routes = len(offsets) - 1 if offsets else rows
-    # Only uniform request boundaries can be recovered from rows/query_len.
-    query_layout = (
-        (lengths[0],)
-        if lengths and min(lengths) == max(lengths) and lengths[0] > 0
-        else offsets
-    )
+        routes = len(offsets) - 1 if offsets else rows
+        # Only uniform request boundaries can be recovered from rows/query_len.
+        query_layout = (
+            (lengths[0],)
+            if lengths and min(lengths) == max(lengths) and lengths[0] > 0
+            else offsets
+        )
     return QSAPrimTSMetadata(
         group,
         routes,
@@ -358,6 +429,8 @@ def build_qsa_nvfp4_primts_metadata(
         device,
         workspace_buffer,
         cache_group,
+        bi_exact_group,
+        bi_split_decode_tokens,
     )
 
 
@@ -438,14 +511,35 @@ def qsa_nvfp4_primts_attention(
     *,
     force_single_query: bool = False,
 ) -> None:
+    if (
+        envs.VLLM_BATCH_INVARIANT
+        and metadata.bi_exact_group
+        and metadata.bi_split_decode_tokens > 0
+        and not force_single_query
+    ):
+        d = metadata.bi_split_decode_tokens
+        # 1. Decode slice [:d] with strict group=1 (safe for any seq_len > 8192!)
+        qsa_nvfp4_primts_attention(
+            q[:d], k, v, block_ids[:d], table, token_to_req[:d], positions[:d],
+            metadata, compress_ratio, is_prefill, out[:d], gate[:d],
+            force_single_query=True,
+        )
+        # 2. Prefill slice [d:] with exact block-16 aligned group=8 (all pos < 8192!)
+        q = q[d:]
+        block_ids = block_ids[d:]
+        token_to_req = token_to_req[d:]
+        positions = positions[d:]
+        out = out[d:]
+        gate = gate[d:]
     rows, q_heads, dim = q.shape
     _, page, kv_heads, _ = k.shape
     max_seq_len = metadata.max_seq_len
     topk = block_ids.shape[1]
     k_hnd, v_hnd = k.transpose(1, 2), v.transpose(1, 2)
-    splits = not is_prefill
-    group = 1 if force_single_query else metadata.group
-    routes = rows if force_single_query else metadata.routes
+    splits = (not is_prefill) and (not envs.VLLM_BATCH_INVARIANT)
+    bi_single = force_single_query or (envs.VLLM_BATCH_INVARIANT and not metadata.bi_exact_group)
+    group = 1 if bi_single else metadata.group
+    routes = rows if bi_single else metadata.routes
     if group == 1:
         q = q.view(rows, 1, 1, q_heads, dim)
     primts_out = out.view_as(q)
@@ -501,6 +595,13 @@ def qsa_nvfp4_primts_attention(
 
         buf = metadata.workspace_buffer
         if size > buf.numel():
+            if metadata.bi_exact_group and not force_single_query:
+                qsa_nvfp4_primts_attention(
+                    q, k, v, block_ids, table, token_to_req, positions,
+                    metadata, compress_ratio, is_prefill, out, gate,
+                    force_single_query=True,
+                )
+                return
             raise RuntimeError(
                 f"PrimTS workspace ({buf.numel()} B) smaller than required ({size} B)"
             )

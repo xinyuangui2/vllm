@@ -292,6 +292,20 @@ def matmul_persistent(
     assert bias is None or bias.dim() == 1, (
         "Currently assuming bias is 1D, let Horace know if you run into this"
     )
+    if (
+        bias is None
+        and a.is_cuda
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and (out_dtype is None or out_dtype == torch.bfloat16)
+        and current_platform.is_device_capability_family(100)
+    ):
+        from vllm.model_executor.determinism.cublaslt_bi_cuda import (
+            try_cublaslt_bi_mm_bf16,
+        )
+        _lt_out = try_cublaslt_bi_mm_bf16(a, b, bias=bias, out_dtype=out_dtype)
+        if _lt_out is not None:
+            return _lt_out
     NUM_SMS = num_compute_units(a.device.index)
     M, K = a.shape
     K, N = b.shape

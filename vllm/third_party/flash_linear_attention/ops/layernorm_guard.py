@@ -16,6 +16,7 @@
 from dataclasses import dataclass
 
 import torch
+
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -72,7 +73,7 @@ def rms_norm_ref(
         "HAS_Z": lambda args: args["Z"] is not None,
     }
 )
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def layer_norm_fwd_kernel(
     X,  # pointer to the input
     Y,  # pointer to the output
@@ -180,8 +181,8 @@ def layer_norm_fwd_kernel(
 
 def calc_rows_per_block(M: int, device: torch.device) -> int:
     if envs.VLLM_BATCH_INVARIANT:
-        # The tile shape must not depend on the row count.
-        return 1
+        # Fixed, so the tile shape does not depend on the row count.
+        return 8
     sm_count = num_compute_units(device.index)
     rows_per_block = next_power_of_2(cdiv(M, 2 * sm_count))
     rows_per_block = min(rows_per_block, 4)
@@ -532,6 +533,37 @@ def _layer_norm_fn_impl(
     through the function due to its @staticmethod forward.
     """
     x_shape_og = x.shape
+    # Fast zero-copy path for 3D [M, H, D] where z is a row-strided slice (e.g. from mixed_qkvz)
+    if (
+        group_size is None
+        and x.ndim == 3
+        and z is not None
+        and z.shape == x_shape_og
+        and x.stride(1) == x.shape[2]
+        and x.stride(2) == 1
+        and z.stride(1) == z.shape[2]
+        and z.stride(2) == 1
+        and weight.shape == (x.shape[2],)
+        and (bias is None or bias.shape == (x.shape[2],))
+    ):
+        M, H, D = x_shape_og
+        x_2d = x.as_strided((M, H * D), (x.stride(0), 1))
+        z_2d = z.as_strided((M, H * D), (z.stride(0), 1))
+        w_2d = weight.contiguous().unsqueeze(0).expand(H, D)
+        b_2d = bias.contiguous().unsqueeze(0).expand(H, D) if bias is not None else None
+        y, _, _ = layer_norm_fwd(
+            x_2d,
+            w_2d,
+            b_2d,
+            eps,
+            z=z_2d,
+            group_size=D,
+            norm_before_gate=norm_before_gate,
+            is_rms_norm=is_rms_norm,
+            activation=activation,
+        )
+        return y.view(x_shape_og)
+
     x = x.reshape(-1, x.shape[-1])
     if x.stride(-1) != 1:
         x = x.contiguous()
@@ -557,7 +589,6 @@ def _layer_norm_fn_impl(
     return y.reshape(x_shape_og)
 
 
-@input_guard
 def layernorm_fn(
     x,
     weight,
@@ -574,7 +605,6 @@ def layernorm_fn(
     )
 
 
-@input_guard
 def rmsnorm_fn(
     x,
     weight,
