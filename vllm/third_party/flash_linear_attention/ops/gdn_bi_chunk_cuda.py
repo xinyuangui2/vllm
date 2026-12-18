@@ -24,6 +24,7 @@ import glob
 import importlib.util
 import os
 from functools import lru_cache
+from types import SimpleNamespace
 
 import torch
 
@@ -822,17 +823,11 @@ class GDNBIChunkSharedWorkspace:
         self.buf_owner_rid = torch.full((pool_size,), -1, dtype=torch.int32, device=device)
         self.buf_chunk_id = torch.full((pool_size,), -1, dtype=torch.int32, device=device)
         self.free_cursor = torch.zeros((1,), dtype=torch.int32, device=device)
-        # Plan tensors (filled ONCE per step on Layer 0, consumed by all 30 GDN layers!)
-        self.plan_bid = torch.full((self.max_n,), -1, dtype=torch.int32, device=device)
-        self.plan_bid_i64 = torch.zeros(self.max_n, dtype=torch.int64, device=device)
-        self.plan_r = torch.zeros(self.max_n, dtype=torch.int32, device=device)
-        self.plan_qlen = torch.zeros(self.max_n, dtype=torch.int32, device=device)
-        self.plan_shift = torch.zeros(self.max_n, dtype=torch.int32, device=device)
-        self.plan_need_gather = torch.zeros(self.max_n, dtype=torch.int32, device=device)
-        self.plan_may_commit = torch.zeros(self.max_n, dtype=torch.int32, device=device)
-        self.plan_pack_cu = torch.zeros(self.max_n + 1, dtype=torch.int64, device=device)
-        self.plan_ckpt_cu = torch.zeros(self.max_n + 1, dtype=torch.int64, device=device)
-        self.plan_ckpt_slot = torch.full((self.max_n,), -1, dtype=torch.int64, device=device)
+        # Plan tensors, filled once per step by the first GDN layer and read by the
+        # other layers. A step can hold ordinary decode rows and speculative decode
+        # rows, which are planned by two calls, so each kind has its own set.
+        self.non_spec_plan = self._new_plan(device)
+        self.spec_plan = self._new_plan(device)
         # Shared packed scratch tensors (ONE copy for all 30 layers!)
         self.q_pack = torch.zeros((max_pack, hk, d), dtype=torch.bfloat16, device=device)
         self.k_pack = torch.zeros((max_pack, hk, d), dtype=torch.bfloat16, device=device)
@@ -841,6 +836,20 @@ class GDNBIChunkSharedWorkspace:
         self.b_pack = torch.zeros((max_pack, hv), dtype=torch.float32, device=device)
         self.out_pack = torch.empty((max_pack, hv, d), dtype=torch.bfloat16, device=device)
         self.ckpt_tmp = torch.zeros((pool_size, hv, d, d), dtype=torch.float32, device=device)
+
+    def _new_plan(self, device: torch.device) -> SimpleNamespace:
+        plan = SimpleNamespace()
+        plan.plan_bid = torch.full((self.max_n,), -1, dtype=torch.int32, device=device)
+        plan.plan_bid_i64 = torch.zeros(self.max_n, dtype=torch.int64, device=device)
+        plan.plan_r = torch.zeros(self.max_n, dtype=torch.int32, device=device)
+        plan.plan_qlen = torch.zeros(self.max_n, dtype=torch.int32, device=device)
+        plan.plan_shift = torch.zeros(self.max_n, dtype=torch.int32, device=device)
+        plan.plan_need_gather = torch.zeros(self.max_n, dtype=torch.int32, device=device)
+        plan.plan_may_commit = torch.zeros(self.max_n, dtype=torch.int32, device=device)
+        plan.plan_pack_cu = torch.zeros(self.max_n + 1, dtype=torch.int64, device=device)
+        plan.plan_ckpt_cu = torch.zeros(self.max_n + 1, dtype=torch.int64, device=device)
+        plan.plan_ckpt_slot = torch.full((self.max_n,), -1, dtype=torch.int64, device=device)
+        return plan
 
     def reset_tracking(self) -> None:
         self.rid_to_buf.fill_(-1)
@@ -922,16 +931,17 @@ def bi_gdn_chunk_decode(
         return
     assert N <= shared_ws.max_n, f"Decode batch N={N} > max_n={shared_ws.max_n}"
 
-    plan_bid = shared_ws.plan_bid[:N]
-    plan_bid_i64 = shared_ws.plan_bid_i64[:N]
-    plan_r = shared_ws.plan_r[:N]
-    plan_qlen = shared_ws.plan_qlen[:N]
-    plan_shift = shared_ws.plan_shift[:N]
-    plan_need_gather = shared_ws.plan_need_gather[:N]
-    plan_may_commit = shared_ws.plan_may_commit[:N]
-    plan_pack_cu = shared_ws.plan_pack_cu[: N + 1]
-    plan_ckpt_cu = shared_ws.plan_ckpt_cu[: N + 1]
-    plan_ckpt_slot = shared_ws.plan_ckpt_slot[:N]
+    plan = shared_ws.spec_plan if is_spec else shared_ws.non_spec_plan
+    plan_bid = plan.plan_bid[:N]
+    plan_bid_i64 = plan.plan_bid_i64[:N]
+    plan_r = plan.plan_r[:N]
+    plan_qlen = plan.plan_qlen[:N]
+    plan_shift = plan.plan_shift[:N]
+    plan_need_gather = plan.plan_need_gather[:N]
+    plan_may_commit = plan.plan_may_commit[:N]
+    plan_pack_cu = plan.plan_pack_cu[: N + 1]
+    plan_ckpt_cu = plan.plan_ckpt_cu[: N + 1]
+    plan_ckpt_slot = plan.plan_ckpt_slot[:N]
 
     if is_first_gdn_layer:
         ext.bi_gdn_plan_decode_v5(
