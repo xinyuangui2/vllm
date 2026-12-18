@@ -1175,9 +1175,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and current_platform.is_device_capability_family(100)
             and os.environ.get("VLLM_DISABLE_BI_CHUNK_GDN", "0") != "1"
         )
-        self._bi_chunk_pool_size = min(
-            max(vllm_config.scheduler_config.max_num_seqs, 128),
-            int(os.environ.get("VLLM_BI_GDN_CHUNK_POOL_SIZE", "128")),
+        # One chunk buffer per request slot. The model runner numbers requests in
+        # [0, max_num_seqs), and the allocator in gdn_bi_chunk_cuda.py never
+        # releases a buffer: with fewer buffers than request slots it takes the
+        # buffer of a live request, whose decode output is then wrong.
+        self._bi_chunk_pool_size = max(
+            vllm_config.scheduler_config.max_num_seqs,
+            int(os.environ.get("VLLM_BI_GDN_CHUNK_POOL_SIZE", "0")),
         )
         self._bi_vllm_cfg_id = id(vllm_config)
         self._bi_chunk_layer_state = None
