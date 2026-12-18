@@ -9,6 +9,9 @@
 
 import torch
 
+_DUMMY_I32: dict = {}
+_DUMMY_BOOL: dict = {}
+
 from vllm.triton_utils import tl, triton
 
 
@@ -17,10 +20,17 @@ from vllm.triton_utils import tl, triton
         "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
         "IS_CONTINUOUS_BATCHING": lambda args: args["ssm_state_indices"] is not None,
-        "IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None,
     }
 )
-@triton.jit(do_not_specialize=["N", "T"])
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "T",
+        "is_spec_decoding",
+        "has_initial_state_mask",
+        "store_final_state_only",
+    ]
+)
 def fused_sigmoid_gating_delta_rule_update_kernel(
     A_log,
     a,
@@ -37,6 +47,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     cu_seqlens,
     ssm_state_indices,
     num_accepted_tokens,
+    has_initial_state,
+    is_spec_decoding,
+    has_initial_state_mask,
+    store_final_state_only,
     scale,
     N: tl.int64,  # num of sequences
     T: tl.int64,  # num of tokens
@@ -57,7 +71,6 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     BETA_SCALE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     IS_CONTINUOUS_BATCHING: tl.constexpr,
-    IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -103,10 +116,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     b_h = tl.zeros([BV, BK], dtype=tl.float32)
     if USE_INITIAL_STATE:
         if IS_CONTINUOUS_BATCHING:
-            if IS_SPEC_DECODING:
+            if is_spec_decoding != 0:
                 i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
             else:
-                i_t = 0
+                i_t = tl.full([], 0, tl.int64)
             # Load state index and check for invalid entries
             state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
                 tl.int64
@@ -118,7 +131,11 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         else:
             p_h0 = h0 + bos * HV * V * K
         p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-        b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+        load_init = tl.full([], True, tl.int1)
+        if has_initial_state_mask != 0:
+            load_init = tl.load(has_initial_state + i_n).to(tl.int1)
+        if load_init:
+            b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     for i_t in range(0, T):
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
@@ -156,21 +173,22 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_o = tl.sum(b_h * b_q[None, :], 1)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
-        # keep the states for multi-query tokens
-        if INPLACE_FINAL_STATE:
-            # Load state index and check for invalid entries
-            final_state_idx = tl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t
-            ).to(tl.int64)
-            # Only store if state index is valid (not NULL_BLOCK_ID=0)
-            if final_state_idx > 0:
-                p_ht = ht + final_state_idx * stride_final_state_token
+        # keep the states for multi-query tokens (skip per-token store in prefill mode)
+        if store_final_state_only == 0:
+            if INPLACE_FINAL_STATE:
+                # Load state index and check for invalid entries
+                final_state_idx = tl.load(
+                    ssm_state_indices + i_n * stride_indices_seq + i_t
+                ).to(tl.int64)
+                # Only store if state index is valid (not NULL_BLOCK_ID=0)
+                if final_state_idx > 0:
+                    p_ht = ht + final_state_idx * stride_final_state_token
+                    p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+                    tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+            else:
+                p_ht = ht + (bos + i_t) * stride_final_state_token
                 p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
                 tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
-        else:
-            p_ht = ht + (bos + i_t) * stride_final_state_token
-            p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-            tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
         # Update pointers for next timestep
         p_q += H * K
@@ -179,6 +197,15 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         p_v += HV * V
         p_b += HV
         p_a += HV
+
+    if store_final_state_only != 0 and INPLACE_FINAL_STATE:
+        final_state_idx = tl.load(
+            ssm_state_indices + i_n * stride_indices_seq
+        ).to(tl.int64)
+        if final_state_idx > 0:
+            p_ht = ht + final_state_idx * stride_final_state_token
+            p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+            tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
 def fused_sigmoid_gating_delta_rule_update(
@@ -200,6 +227,12 @@ def fused_sigmoid_gating_delta_rule_update(
     use_qk_l2norm_in_kernel: bool = False,
     is_kda: bool = False,
     beta_scale: float = 1.0,
+    has_initial_state: torch.Tensor | None = None,
+    store_final_state_only: bool = False,
+    state_checkpoints: torch.Tensor | None = None,
+    checkpoint_cu_starts: torch.Tensor | None = None,
+    checkpoint_every_n_tokens: int = 0,
+    checkpoint_state_indices: torch.Tensor | None = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -207,6 +240,48 @@ def fused_sigmoid_gating_delta_rule_update(
     computation and the recurrent delta rule update for better performance.
     """
     B, T, H, K, V = *k.shape, v.shape[-1]
+    from vllm import envs as _vllm_envs
+    if (
+        _vllm_envs.VLLM_BATCH_INVARIANT
+        and not is_kda
+        and K == 128
+        and V == 128
+        and q.is_cuda
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and A_log.dtype in (torch.float32, torch.bfloat16)
+        and dt_bias.dtype in (torch.float32, torch.bfloat16)
+        and (initial_state is None or initial_state.dtype == torch.float32)
+    ):
+        from .gdn_bi_cuda import gdn_bi_recurrence_cuda
+        return gdn_bi_recurrence_cuda(
+            A_log=A_log,
+            a=a,
+            b=b,
+            dt_bias=dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            beta=beta,
+            threshold=threshold,
+            scale=scale,
+            initial_state=initial_state,
+            inplace_final_state=inplace_final_state,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=ssm_state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            beta_scale=beta_scale,
+            has_initial_state=has_initial_state,
+            store_final_state_only=store_final_state_only,
+            state_checkpoints=state_checkpoints,
+            checkpoint_cu_starts=checkpoint_cu_starts,
+            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            checkpoint_state_indices=checkpoint_state_indices,
+        )
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
@@ -242,6 +317,26 @@ def fused_sigmoid_gating_delta_rule_update(
     else:
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
+    # Pass valid dummy pointers when optional runtime-guarded tensors are None
+    # so prefill, decode, and MTP3 spec-decode share ONE identical compiled PTX!
+    _is_spec = 1 if num_accepted_tokens is not None else 0
+    _has_init_mask = 1 if has_initial_state is not None else 0
+    _store_final_only = 1 if store_final_state_only else 0
+    _dev = q.device
+    if num_accepted_tokens is not None:
+        _num_acc_arg = num_accepted_tokens
+    else:
+        _num_acc_arg = _DUMMY_I32.get(_dev)
+        if _num_acc_arg is None:
+            _num_acc_arg = torch.zeros(1, dtype=torch.int32, device=_dev)
+            _DUMMY_I32[_dev] = _num_acc_arg
+    if has_initial_state is not None:
+        _has_init_arg = has_initial_state
+    else:
+        _has_init_arg = _DUMMY_BOOL.get(_dev)
+        if _has_init_arg is None:
+            _has_init_arg = torch.ones(1, dtype=torch.bool, device=_dev)
+            _DUMMY_BOOL[_dev] = _has_init_arg
     grid = (NK, NV, N * HV)
     fused_sigmoid_gating_delta_rule_update_kernel[grid](
         A_log=A_log,
@@ -258,7 +353,11 @@ def fused_sigmoid_gating_delta_rule_update(
         ht=final_state,
         cu_seqlens=cu_seqlens,
         ssm_state_indices=ssm_state_indices,
-        num_accepted_tokens=num_accepted_tokens,
+        num_accepted_tokens=_num_acc_arg,
+        has_initial_state=_has_init_arg,
+        is_spec_decoding=_is_spec,
+        has_initial_state_mask=_has_init_mask,
+        store_final_state_only=_store_final_only,
         scale=scale,
         N=N,
         T=T,

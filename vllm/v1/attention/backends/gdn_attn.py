@@ -147,6 +147,10 @@ class GDNAttentionBackend(AttentionBackend):
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         return True
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
 
 @dataclass
 class GDNAttentionMetadata:
@@ -210,6 +214,12 @@ class GDNAttentionMetadata:
     # convolution kernels that take their layout on the host.
     non_spec_query_lens_cpu: list[int] | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
+
+    # Wave-2 BI Chunk-Aligned C=64 TensorCore GDN metadata
+    bi_spec_req_idx: torch.Tensor | None = None
+    bi_spec_start_pos: torch.Tensor | None = None
+    bi_non_spec_req_idx: torch.Tensor | None = None
+    bi_non_spec_start_pos: torch.Tensor | None = None
 
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
@@ -340,6 +350,23 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             (self.decode_cudagraph_max_bs,),
             dtype=torch.int32,
             device=device,
+        )
+        self.bi_req_idx_mapping: torch.Tensor | None = None
+        _bi_max_bs = max(
+            self.decode_cudagraph_max_bs,
+            self.vllm_config.scheduler_config.max_num_seqs,
+        )
+        self.bi_spec_req_idx: torch.Tensor = torch.full(
+            (_bi_max_bs,), -1, dtype=torch.int32, device=device
+        )
+        self.bi_spec_start_pos: torch.Tensor = torch.zeros(
+            (_bi_max_bs,), dtype=torch.int32, device=device
+        )
+        self.bi_non_spec_req_idx: torch.Tensor = torch.full(
+            (_bi_max_bs,), -1, dtype=torch.int32, device=device
+        )
+        self.bi_non_spec_start_pos: torch.Tensor = torch.zeros(
+            (_bi_max_bs,), dtype=torch.int32, device=device
         )
 
         self.use_replayssm: bool = (
@@ -792,6 +819,40 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # metadata below is indexed by request.
         batch_size = m.num_reqs
 
+        bi_spec_req_idx: torch.Tensor | None = None
+        bi_spec_start_pos: torch.Tensor | None = None
+        bi_non_spec_req_idx: torch.Tensor | None = None
+        bi_non_spec_start_pos: torch.Tensor | None = None
+        import vllm.envs as _gdn_envs
+        if _gdn_envs.VLLM_BATCH_INVARIANT:
+            _dev = query_start_loc.device
+            _qlen_all = query_start_loc[1 : batch_size + 1] - query_start_loc[:batch_size]
+            _sp_all = (m.seq_lens[:batch_size] - _qlen_all).to(torch.int32)
+            _rid_map = self.bi_req_idx_mapping
+            if _rid_map is not None:
+                _k = min(batch_size, int(_rid_map.shape[0]))
+                _rid_all = torch.full((batch_size,), -1, dtype=torch.int32, device=_dev)
+                if _k > 0:
+                    _rid_all[:_k] = _rid_map[:_k].to(torch.int32)
+            else:
+                # CUDA graph capture dummy batch (no real requests yet)
+                _rid_all = torch.arange(batch_size, dtype=torch.int32, device=_dev)
+                _sp_all = torch.zeros((batch_size,), dtype=torch.int32, device=_dev)
+
+            if spec_sequence_masks is None:
+                bi_non_spec_req_idx = _rid_all
+                bi_non_spec_start_pos = _sp_all
+            elif num_prefills == 0 and num_decodes == 0:
+                bi_spec_req_idx = _rid_all[:num_spec_decodes]
+                bi_spec_start_pos = _sp_all[:num_spec_decodes]
+            else:
+                assert spec_sequence_masks_cpu is not None
+                _ns_mask_cpu = ~spec_sequence_masks_cpu
+                bi_spec_req_idx = _rid_all[spec_sequence_masks_cpu]
+                bi_spec_start_pos = _sp_all[spec_sequence_masks_cpu]
+                bi_non_spec_req_idx = _rid_all[_ns_mask_cpu]
+                bi_non_spec_start_pos = _sp_all[_ns_mask_cpu]
+
         if self._stage_spec_decode(
             num_prefills, num_decodes, num_spec_decodes, num_spec_decode_tokens
         ):
@@ -834,6 +895,18 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_accepted_tokens = self.num_accepted_tokens[:batch_size]
             num_accepted_tokens[num_spec_decodes:].fill_(1)
 
+            if bi_spec_req_idx is not None and bi_spec_start_pos is not None:
+                self.bi_spec_req_idx[:num_spec_decodes].copy_(
+                    bi_spec_req_idx, non_blocking=True
+                )
+                bi_spec_req_idx = self.bi_spec_req_idx[:batch_size]
+                bi_spec_req_idx[num_spec_decodes:].fill_(-1)
+                self.bi_spec_start_pos[:num_spec_decodes].copy_(
+                    bi_spec_start_pos, non_blocking=True
+                )
+                bi_spec_start_pos = self.bi_spec_start_pos[:batch_size]
+                bi_spec_start_pos[num_spec_decodes:].fill_(0)
+
         if self._stage_decode(num_prefills, num_decodes, num_spec_decodes):
             self.non_spec_state_indices_tensor[:num_decodes].copy_(
                 non_spec_state_indices_tensor, non_blocking=True
@@ -849,6 +922,18 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_num_query_tokens = non_spec_query_start_loc[-1]  # type: ignore[index]
             non_spec_query_start_loc = self.non_spec_query_start_loc[: batch_size + 1]
             non_spec_query_start_loc[num_decodes + 1 :].fill_(non_spec_num_query_tokens)
+
+            if bi_non_spec_req_idx is not None and bi_non_spec_start_pos is not None:
+                self.bi_non_spec_req_idx[:num_decodes].copy_(
+                    bi_non_spec_req_idx[:num_decodes], non_blocking=True
+                )
+                bi_non_spec_req_idx = self.bi_non_spec_req_idx[:batch_size]
+                bi_non_spec_req_idx[num_decodes:].fill_(-1)
+                self.bi_non_spec_start_pos[:num_decodes].copy_(
+                    bi_non_spec_start_pos[:num_decodes], non_blocking=True
+                )
+                bi_non_spec_start_pos = self.bi_non_spec_start_pos[:batch_size]
+                bi_non_spec_start_pos[num_decodes:].fill_(0)
 
         attn_metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,
@@ -887,6 +972,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_query_lens_cpu=non_spec_query_lens_host,
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
+            bi_spec_req_idx=bi_spec_req_idx,
+            bi_spec_start_pos=bi_spec_start_pos,
+            bi_non_spec_req_idx=bi_non_spec_req_idx,
+            bi_non_spec_start_pos=bi_non_spec_start_pos,
         )
         return attn_metadata
 

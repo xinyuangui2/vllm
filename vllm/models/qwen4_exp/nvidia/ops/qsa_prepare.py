@@ -617,7 +617,8 @@ def qsa_prepare(
     assert main_qkv.stride(-1) == 1
     assert main_slot_mapping.shape == (num_tokens,)
 
-    if num_tokens <= 4096:
+    from vllm import envs as _vllm_envs
+    if _vllm_envs.VLLM_BATCH_INVARIANT or num_tokens <= 4096:
         TILE_T_Q, TILE_H_Q = 2, 2
     else:
         TILE_T_Q, TILE_H_Q = 2, 4
@@ -627,7 +628,7 @@ def qsa_prepare(
     grid_size = num_k_work + num_q_work + num_main_work
     # ~1 wave at num_warps=1 on B300; larger grids regress in decode (c=64,
     # dql=4 at 4,928 CTAs) and prefill (M >= 384).
-    use_pdl = current_platform.is_arch_support_pdl() and grid_size <= 4096
+    use_pdl = (not _vllm_envs.VLLM_BATCH_INVARIANT) and current_platform.is_arch_support_pdl() and grid_size <= 4096
     _qsa_prepare_kernel[(grid_size,)](
         q,
         q.stride(0),

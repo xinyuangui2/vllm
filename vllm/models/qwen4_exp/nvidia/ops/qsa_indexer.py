@@ -581,11 +581,18 @@ def _topk(
 ) -> None:
     # gvr_2 where it can run, else the cooperative/persistent chain.
     block_topk = token_topk // compress_ratio
+    if envs.VLLM_BATCH_INVARIANT:
+        from vllm.models.qwen4_exp.nvidia.ops.bi_qsa_topk_cuda import bi_qsa_topk
+
+        bi_qsa_topk(logits, visible_blocks, block_topk, block_indices)
+        return
+
     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
         return
     cooperative_supported = (
-        logits.shape[0] <= 64
+        (not envs.VLLM_BATCH_INVARIANT)
+        and logits.shape[0] <= 64
         and logits.stride(0) % 4 == 0
         and current_platform.has_device_capability(90)
         and not current_platform.is_device_capability_family(110)
