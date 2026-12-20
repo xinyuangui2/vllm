@@ -149,7 +149,8 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
         return "allgather_reducescatter"
 
     if requested == "auto":
-        if not _prefers_one_sided_all2all(config):
+        # Batch-invariant mode needs the all-gather / fixed-order reduce-scatter combine.
+        if envs.VLLM_BATCH_INVARIANT or not _prefers_one_sided_all2all(config):
             return "allgather_reducescatter"
         requested = "flashinfer_nvlink_one_sided"
 

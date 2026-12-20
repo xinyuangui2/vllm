@@ -660,15 +660,20 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         if (
             envs.VLLM_BATCH_INVARIANT
-            and current_platform.is_rocm()
+            and current_platform.is_cuda_alike()
             and input_.is_floating_point()
         ):
+            # The expert-parallel combine sums each token's per-rank partial outputs here. The fixed
+            # ascending-rank FP32 sum keeps a token's result independent of the batch.
             from vllm.model_executor.determinism.batch_invariant import (
                 reduce_scatter_batch_invariant,
             )
 
             result = reduce_scatter_batch_invariant(
-                input_tensor, self.device_group, sizes=sizes
+                input_tensor,
+                self.device_group,
+                sizes=sizes,
+                pynccl_comm=pynccl_comm if current_platform.is_cuda() else None,
             )
             if output is not None:
                 return output.copy_(result)
