@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.parallel import ExpertPlacementStrategy
 from vllm.distributed import (
@@ -648,6 +649,9 @@ class MoERunner(MoERunnerInterface):
         if (
             self.routed_experts.quant_method.is_monolithic
             and self.moe_config.dp_size > 1
+            # Batch-invariant mode keeps the kernel's own routing and the fixed-order finalize. Padding rows then
+            # reach experts, but a row's result does not depend on the other rows.
+            and not envs.VLLM_BATCH_INVARIANT
             and self.routed_experts.supports_precomputed_routing
             # The simulator feeds the kernel random logits to route itself.
             and not isinstance(self.router, RoutingSimulatorRouter)
