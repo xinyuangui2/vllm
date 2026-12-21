@@ -656,6 +656,45 @@ def qsa_select_paged_decode(
     assert visible_blocks.shape == (q.shape[0],)
 
     columns = page_table.shape[1] * k_cache.shape[1]
+    if envs.VLLM_BATCH_INVARIANT:
+        # Score with the prefill kernel. The decode kernel tiles the q.k dot
+        # products differently, so its float32 logits differ from the prefill
+        # kernel's in the last bits on ~0.3% of entries. When such an entry sits
+        # on a tie at the top-k boundary, decode selects a different block than
+        # prefill (or a trainer that recomputes the sequence in one pass) for the
+        # same token. With one kernel, a token gets the same logits whether it
+        # is decoded or prefilled.
+        query_start_loc = torch.arange(
+            0,
+            q.shape[0] + 1,
+            decode_query_len,
+            dtype=torch.int32,
+            device=q.device,
+        )
+        logits = _prefill_logits(
+            q,
+            k_cache,
+            page_table,
+            query_start_loc,
+            visible_blocks,
+            torch.empty((q.shape[0] * columns,), dtype=torch.float32, device=q.device),
+            max_query_len=decode_query_len,
+            logits_width=columns,
+            query_offset=0,
+            num_queries=q.shape[0],
+        )
+        _topk(
+            logits,
+            visible_blocks,
+            token_topk,
+            compress_ratio,
+            block_indices,
+            torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
+            topk_backend,
+            prefill=False,
+        )
+        return
+
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
     tiles_per_program = _decode_tiles_per_program(num_requests, columns)
     use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
