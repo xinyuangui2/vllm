@@ -101,6 +101,9 @@ from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
     fused_gdn_decode_post_conv_mtp_triton,
 )
+from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import (
+    bi_gdn_prefill_conv_and_prep,
+)
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
@@ -1130,11 +1133,26 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         elif current_platform.is_xpu():
             self.gdn_decode_kernel = "XPU"
 
+        self._use_bi_chunk_gdn_v9 = (
+            envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_device_capability_family(100)
+            and self.speculative_config is not None
+            and not self.gqa_interleaved_layout
+            and self.conv1d.bias is None
+            and self.activation in ("silu", "swish")
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.norm.bias is None
+            and self.norm.norm_before_gate
+            and self.norm.activation in ("silu", "swish", "sigmoid")
+            and self.num_k_heads // self.tp_size == 16
+            and self.num_v_heads // self.tp_size == 32
+        )
         self.enable_fused_gdn_spec_decode = (
             self.gdn_decode_kernel == "cuda"
             and self.speculative_config is not None
             and not envs.VLLM_BATCH_INVARIANT
-        )
+        ) or self._use_bi_chunk_gdn_v9
         if self.speculative_config is not None:
             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
         # Cached-decode kernel (reuses the engine-level mamba_* flags). When
@@ -1173,7 +1191,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self._use_bi_chunk_gdn = (
             envs.VLLM_BATCH_INVARIANT
             and current_platform.is_device_capability_family(100)
-            and os.environ.get("VLLM_DISABLE_BI_CHUNK_GDN", "0") != "1"
         )
         # One chunk buffer per request slot. The model runner numbers requests in
         # [0, max_num_seqs), and the allocator in gdn_bi_chunk_cuda.py never
@@ -1183,15 +1200,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             vllm_config.scheduler_config.max_num_seqs,
             int(os.environ.get("VLLM_BI_GDN_CHUNK_POOL_SIZE", "0")),
         )
-        self._bi_vllm_cfg_id = id(vllm_config)
         self._bi_chunk_layer_state = None
         self._bi_chunk_shared_ws = None
-        if self._use_bi_chunk_gdn:
-            if not hasattr(vllm_config, "_bi_gdn_first_layer_assigned"):
-                vllm_config._bi_gdn_first_layer_assigned = True
-                self._is_first_bi_gdn_layer = True
-            else:
-                self._is_first_bi_gdn_layer = False
+        if self._use_bi_chunk_gdn and not hasattr(
+            vllm_config, "_bi_gdn_first_layer_assigned"
+        ):
+            vllm_config._bi_gdn_first_layer_assigned = True
+            self._is_first_bi_gdn_layer = True
         else:
             self._is_first_bi_gdn_layer = False
 
@@ -2376,6 +2391,99 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out[:num_actual_tokens],
             )
 
+    def _run_bi_chunk_decode(
+        self,
+        conv_output: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        ssm_state: torch.Tensor,
+        out_dst: torch.Tensor,
+        req_idx: torch.Tensor,
+        start_pos: torch.Tensor,
+        q_start_loc: torch.Tensor,
+        state_indices: torch.Tensor,
+        num_accepted: torch.Tensor | None,
+        is_spec: bool,
+        max_qlen: int,
+    ) -> None:
+        from vllm.third_party.flash_linear_attention.ops.gdn_bi_chunk_cuda import (
+            bi_gdn_chunk_decode,
+            bi_gdn_chunk_decode_fused,
+        )
+
+        n_rows = req_idx.shape[0]
+        _kv_c = self.kv_cache
+        _kv_tail = _kv_c[2] if len(_kv_c) == 4 else None
+        _gb_tail = _kv_c[3] if len(_kv_c) == 4 else None
+        if (
+            self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and conv_output.dtype == torch.bfloat16
+            and a.dtype == torch.bfloat16
+            and b.dtype == torch.bfloat16
+            and self.dt_bias.dtype == torch.bfloat16
+            and self.A_log.dtype == torch.float32
+        ):
+            bi_gdn_chunk_decode_fused(
+                conv_output=conv_output,
+                a=a,
+                b=b,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                beta_scale=self.beta_scale,
+                ssm_state=ssm_state,
+                out_dst=out_dst,
+                req_idx=req_idx,
+                start_pos=start_pos,
+                q_start_loc=q_start_loc[: n_rows + 1],
+                state_indices=state_indices[:n_rows],
+                num_accepted=num_accepted[:n_rows]
+                if num_accepted is not None
+                else None,
+                layer_state=self._bi_chunk_layer_state,
+                shared_ws=self._bi_chunk_shared_ws,
+                is_first_gdn_layer=self._is_first_bi_gdn_layer,
+                is_spec=is_spec,
+                max_qlen=max_qlen,
+                kv_tail=_kv_tail,
+                gb_tail=_gb_tail,
+            )
+            return
+        q, k, v, g, beta = fused_post_conv_prep(
+            conv_output=conv_output,
+            a=a,
+            b=b,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            num_k_heads=self.num_k_heads // self.tp_size,
+            head_k_dim=self.head_k_dim,
+            head_v_dim=self.head_v_dim,
+            apply_l2norm=True,
+            output_g_exp=True,
+            beta_scale=self.beta_scale,
+        )
+        bi_gdn_chunk_decode(
+            q_new=q,
+            k_new=k,
+            v_new=v,
+            g_new=g,
+            b_new=beta,
+            ssm_state=ssm_state,
+            out_dst=out_dst,
+            req_idx=req_idx,
+            start_pos=start_pos,
+            q_start_loc=q_start_loc[: n_rows + 1],
+            state_indices=state_indices[:n_rows],
+            num_accepted=num_accepted[:n_rows] if num_accepted is not None else None,
+            layer_state=self._bi_chunk_layer_state,
+            shared_ws=self._bi_chunk_shared_ws,
+            is_first_gdn_layer=self._is_first_bi_gdn_layer,
+            is_spec=is_spec,
+            max_qlen=max_qlen,
+            kv_tail=_kv_tail,
+            gb_tail=_gb_tail,
+        )
+
     def _forward_core(
         self,
         mixed_qkv: torch.Tensor,
@@ -2556,6 +2664,52 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ).transpose(0, 1),
                 ]
             )
+        elif (
+            attn_metadata.num_prefills > 0
+            and attn_metadata.num_decodes == 0
+            and self.conv1d.bias is None
+            and self.activation in ("silu", "swish")
+            and envs.VLLM_BATCH_INVARIANT
+            and conv_weights.shape[1] == 4
+            and mixed_qkv_non_spec is not None
+            and mixed_qkv_non_spec.stride(1) == 1
+            and non_spec_query_start_loc is not None
+            and non_spec_state_indices_tensor is not None
+            and has_initial_state is not None
+            and self.head_k_dim == self.head_v_dim
+            and self.head_k_dim == 128
+        ):
+            if spec_sequence_masks is not None:
+                a_non_spec = a.index_select(0, non_spec_token_indx)
+                b_non_spec = b.index_select(0, non_spec_token_indx)
+            else:
+                a_non_spec, b_non_spec = a, b
+            cidx_1d = (
+                non_spec_state_indices_tensor[:, 0]
+                if non_spec_state_indices_tensor.ndim == 2
+                else non_spec_state_indices_tensor
+            )
+            lens_pf = attn_metadata.non_spec_query_lens_cpu
+            max_sl = max(lens_pf) if lens_pf else mixed_qkv_non_spec.shape[0]
+            prefill_post_conv = bi_gdn_prefill_conv_and_prep(
+                mixed_qkv_non_spec,
+                conv_weights,
+                conv_state,
+                query_start_loc=non_spec_query_start_loc,
+                cache_indices=cidx_1d,
+                has_initial_state=has_initial_state,
+                a=a_non_spec,
+                b=b_non_spec,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                num_k_heads=self.num_k_heads // self.tp_size,
+                head_dim=self.head_k_dim,
+                output_g_exp=self._use_bi_chunk_gdn
+                or self.gdn_prefill_backend == "flashinfer",
+                beta_scale=self.beta_scale,
+                max_seqlen=max_sl,
+                null_block_id=NULL_BLOCK_ID,
+            )
         elif attn_metadata.num_prefills > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
@@ -2734,41 +2888,23 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if self._use_bi_chunk_gdn and self._bi_chunk_layer_state is None:
             from vllm.third_party.flash_linear_attention.ops.gdn_bi_chunk_cuda import (
                 GDNBIChunkLayerState,
-                GDNBIChunkSharedWorkspace,
                 get_shared_ws,
             )
+
             _hk = self.num_k_heads // self.tp_size
             _hv = self.num_v_heads // self.tp_size
-            _dev = ssm_state.device
             self._bi_chunk_layer_state = GDNBIChunkLayerState(
-                self._bi_chunk_pool_size, _hk, _hv, self.head_k_dim, _dev
+                self._bi_chunk_pool_size, _hk, _hv, self.head_v_dim, ssm_state.device
             )
             self._bi_chunk_shared_ws = get_shared_ws(
-                self._bi_chunk_pool_size, _hk, _hv, self.head_k_dim, _dev
+                self._bi_chunk_pool_size, _hk, _hv, self.head_v_dim, ssm_state.device
             )
-            # Ensure fresh chunk_id tracker per engine instance
             if self._is_first_bi_gdn_layer:
                 self._bi_chunk_shared_ws.reset_tracking()
 
         spec_in_place = False
         # 2.1: Process the multi-query part
         if spec_sequence_masks is not None and self._use_bi_chunk_gdn:
-            from vllm.third_party.flash_linear_attention.ops.gdn_bi_chunk_cuda import (
-                bi_gdn_chunk_decode,
-            )
-            q_s, k_s, v_s, g_s, b_s = fused_post_conv_prep(
-                conv_output=mixed_qkv_spec,
-                a=a_spec,
-                b=b_spec,
-                A_log=self.A_log,
-                dt_bias=self.dt_bias,
-                num_k_heads=self.num_k_heads // self.tp_size,
-                head_k_dim=self.head_k_dim,
-                head_v_dim=self.head_v_dim,
-                apply_l2norm=True,
-                output_g_exp=True,
-                beta_scale=self.beta_scale,
-            )
             _t_spec = mixed_qkv_spec.shape[0]
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
                 _spec_out_dst = core_attn_out[:_t_spec]
@@ -2776,28 +2912,24 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             else:
                 _spec_out_dst = torch.empty(
                     (_t_spec, self.num_v_heads // self.tp_size, self.head_v_dim),
-                    dtype=v_s.dtype,
-                    device=v_s.device,
+                    dtype=mixed_qkv_spec.dtype,
+                    device=mixed_qkv_spec.device,
                 )
-            _n_spec_rows = attn_metadata.bi_spec_req_idx.shape[0]
-            bi_gdn_chunk_decode(
-                q_new=q_s,
-                k_new=k_s,
-                v_new=v_s,
-                g_new=g_s,
-                b_new=b_s,
-                ssm_state=ssm_state,
-                out_dst=_spec_out_dst,
-                req_idx=attn_metadata.bi_spec_req_idx,
-                start_pos=attn_metadata.bi_spec_start_pos,
-                q_start_loc=spec_query_start_loc[: _n_spec_rows + 1],
-                state_indices=spec_state_indices_tensor[:_n_spec_rows],
-                num_accepted=num_accepted_tokens[:_n_spec_rows],
-                layer_state=self._bi_chunk_layer_state,
-                shared_ws=self._bi_chunk_shared_ws,
-                is_first_gdn_layer=self._is_first_bi_gdn_layer,
+            self._run_bi_chunk_decode(
+                mixed_qkv_spec,
+                a_spec,
+                b_spec,
+                ssm_state,
+                _spec_out_dst,
+                attn_metadata.bi_spec_req_idx,
+                attn_metadata.bi_spec_start_pos,
+                spec_query_start_loc,
+                spec_state_indices_tensor,
+                num_accepted_tokens,
                 is_spec=True,
-                max_qlen=self.num_spec + 1 if hasattr(self, "num_spec") else int(spec_state_indices_tensor.shape[1]),
+                max_qlen=self.num_spec + 1
+                if hasattr(self, "num_spec")
+                else int(spec_state_indices_tensor.shape[1]),
             )
             core_attn_out_spec = _spec_out_dst.unsqueeze(0)
             last_recurrent_state = None
@@ -2882,66 +3014,53 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     attn_metadata,
                 )
                 core_attn_out_decode = out_decode.transpose(0, 1)
+            elif self._use_bi_chunk_gdn:
+                _out_dec = torch.empty(
+                    (
+                        num_decode_tokens,
+                        self.num_v_heads // self.tp_size,
+                        self.head_v_dim,
+                    ),
+                    dtype=mixed_qkv_non_spec.dtype,
+                    device=mixed_qkv_non_spec.device,
+                )
+                _nd = attn_metadata.num_decodes
+                self._run_bi_chunk_decode(
+                    mixed_qkv_non_spec[:num_decode_tokens],
+                    a[:num_decode_tokens],
+                    b[:num_decode_tokens],
+                    ssm_state,
+                    _out_dec,
+                    attn_metadata.bi_non_spec_req_idx[:_nd],
+                    attn_metadata.bi_non_spec_start_pos[:_nd],
+                    non_spec_query_start_loc,
+                    non_spec_state_indices_tensor,
+                    None,
+                    is_spec=False,
+                    max_qlen=1,
+                )
+                core_attn_out_decode = _out_dec.unsqueeze(0)
             else:
-                if self._use_bi_chunk_gdn:
-                    from vllm.third_party.flash_linear_attention.ops.gdn_bi_chunk_cuda import (
-                        bi_gdn_chunk_decode,
-                    )
-                    q_d, k_d, v_d, g_d, b_d = fused_post_conv_prep(
-                        conv_output=mixed_qkv_non_spec[:num_decode_tokens],
-                        a=a[:num_decode_tokens],
-                        b=b[:num_decode_tokens],
-                        A_log=self.A_log,
-                        dt_bias=self.dt_bias,
-                        num_k_heads=self.num_k_heads // self.tp_size,
-                        head_k_dim=self.head_k_dim,
-                        head_v_dim=self.head_v_dim,
-                        apply_l2norm=True,
-                        output_g_exp=True,
-                        beta_scale=self.beta_scale,
-                    )
-                    _out_dec = torch.empty(
-                        (num_decode_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-                        dtype=v_d.dtype,
-                        device=v_d.device,
-                    )
-                    _nd = attn_metadata.num_decodes
-                    bi_gdn_chunk_decode(
-                        q_new=q_d, k_new=k_d, v_new=v_d, g_new=g_d, b_new=b_d,
-                        ssm_state=ssm_state, out_dst=_out_dec,
-                        req_idx=attn_metadata.bi_non_spec_req_idx[:_nd],
-                        start_pos=attn_metadata.bi_non_spec_start_pos[:_nd],
-                        q_start_loc=non_spec_query_start_loc[: _nd + 1],
-                        state_indices=non_spec_state_indices_tensor[:_nd],
-                        num_accepted=None,
-                        layer_state=self._bi_chunk_layer_state,
-                        shared_ws=self._bi_chunk_shared_ws,
-                        is_first_gdn_layer=self._is_first_bi_gdn_layer,
-                        is_spec=False,
-                        max_qlen=1,
-                    )
-                    core_attn_out_decode = _out_dec.unsqueeze(0)
-                else:
-                    query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
-                        mixed_qkv_non_spec[:num_decode_tokens]  # type: ignore[index]
-                    )
-                    core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
-                        A_log=self.A_log,
-                        a=a[:num_decode_tokens],
-                        b=b[:num_decode_tokens],
-                        dt_bias=self.dt_bias,
-                        q=query_decode,
-                        k=key_decode,
-                        v=value_decode,
-                        initial_state=ssm_state,
-                        inplace_final_state=True,
-                        cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
-                            : attn_metadata.num_decodes + 1
-                        ],
-                        ssm_state_indices=non_spec_state_indices_tensor,
-                        use_qk_l2norm_in_kernel=True,
-                        beta_scale=self.beta_scale,
-                    )
+                query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
+                    mixed_qkv_non_spec[:num_decode_tokens]  # type: ignore[index]
+                )
+                core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
+                    A_log=self.A_log,
+                    a=a[:num_decode_tokens],
+                    b=b[:num_decode_tokens],
+                    dt_bias=self.dt_bias,
+                    q=query_decode,
+                    k=key_decode,
+                    v=value_decode,
+                    initial_state=ssm_state,
+                    inplace_final_state=True,
+                    cu_seqlens=non_spec_query_start_loc[  # type: ignore[index]
+                        : attn_metadata.num_decodes + 1
+                    ],
+                    ssm_state_indices=non_spec_state_indices_tensor,
+                    use_qk_l2norm_in_kernel=True,
+                    beta_scale=self.beta_scale,
+                )
         else:
             core_attn_out_decode = None
 
@@ -2960,45 +3079,64 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 from vllm.third_party.flash_linear_attention.ops.gdn_bi_chunk_cuda import (
                     bi_gdn_chunk_prefill,
                 )
-                prefill_out = None
+
                 if spec_sequence_masks is None:
                     prefill_out = core_attn_out[num_decode_tokens:num_actual_tokens]
                     prefill_in_place = True
                 else:
                     prefill_out = torch.empty(
-                        (query_non_spec.shape[1], self.num_v_heads // self.tp_size, self.head_v_dim),
+                        (
+                            query_non_spec.shape[1],
+                            self.num_v_heads // self.tp_size,
+                            self.head_v_dim,
+                        ),
                         dtype=value_non_spec.dtype,
                         device=value_non_spec.device,
                     )
-                _pf_rid = attn_metadata.bi_non_spec_req_idx[num_decode_tokens:] if split_non_spec else attn_metadata.bi_non_spec_req_idx
-                _pf_sp = attn_metadata.bi_non_spec_start_pos[num_decode_tokens:] if split_non_spec else attn_metadata.bi_non_spec_start_pos
+                _pf_rid = (
+                    attn_metadata.bi_non_spec_req_idx[num_decode_tokens:]
+                    if split_non_spec
+                    else attn_metadata.bi_non_spec_req_idx
+                )
+                _pf_sp = (
+                    attn_metadata.bi_non_spec_start_pos[num_decode_tokens:]
+                    if split_non_spec
+                    else attn_metadata.bi_non_spec_start_pos
+                )
                 plan = attn_metadata.flashinfer_checkpoint_plan
+                ckpt_kwargs = {}
                 if plan is not None:
                     (state_checkpoints,) = current_workspace_manager().get_simultaneous(
                         self._checkpoint_buffer_spec
                     )
                     state_checkpoints = state_checkpoints[: plan.num_checkpoints]
-                    bi_gdn_chunk_prefill(
-                        q=query_non_spec.squeeze(0),
-                        k=key_non_spec.squeeze(0),
-                        v=value_non_spec.squeeze(0),
-                        g=g_non_spec.squeeze(0),
-                        beta=beta_non_spec.squeeze(0),
-                        ssm_state=ssm_state,
-                        out_dst=prefill_out,
-                        cu_seqlens=attn_metadata.prefill_query_start_loc,
-                        state_indices=prefill_state_indices,
-                        has_initial_state=prefill_has_initial_state,
-                        req_idx=_pf_rid,
-                        start_pos=_pf_sp,
-                        layer_state=self._bi_chunk_layer_state,
-                        shared_ws=self._bi_chunk_shared_ws,
-                        is_first_gdn_layer=self._is_first_bi_gdn_layer,
+                    ckpt_kwargs = dict(
                         state_checkpoints=state_checkpoints,
                         checkpoint_cu_starts=plan.cu_starts,
                         checkpoint_every_n_tokens=plan.every_n_tokens,
                         checkpoint_state_indices=plan.slots,
                     )
+                bi_gdn_chunk_prefill(
+                    q=query_non_spec.squeeze(0),
+                    k=key_non_spec.squeeze(0),
+                    v=value_non_spec.squeeze(0),
+                    g=g_non_spec.squeeze(0),
+                    beta=beta_non_spec.squeeze(0),
+                    ssm_state=ssm_state,
+                    out_dst=prefill_out,
+                    cu_seqlens=attn_metadata.prefill_query_start_loc,
+                    state_indices=prefill_state_indices,
+                    has_initial_state=prefill_has_initial_state,
+                    req_idx=_pf_rid,
+                    start_pos=_pf_sp,
+                    layer_state=self._bi_chunk_layer_state,
+                    shared_ws=self._bi_chunk_shared_ws,
+                    is_first_gdn_layer=self._is_first_bi_gdn_layer,
+                    kv_tail=self_kv_cache[2] if len(self_kv_cache) == 4 else None,
+                    gb_tail=self_kv_cache[3] if len(self_kv_cache) == 4 else None,
+                    **ckpt_kwargs,
+                )
+                if plan is not None:
                     assert attn_metadata.checkpoint is not None
                     assert attn_metadata.non_spec_query_start_loc is not None
                     assert conv_input_non_spec is not None
@@ -3010,85 +3148,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         recurrent_state=ssm_state,
                         cu_seqlens=attn_metadata.non_spec_query_start_loc,
                         recurrent_rows=plan.rows,
-                    )
-                else:
-                    bi_gdn_chunk_prefill(
-                        q=query_non_spec.squeeze(0),
-                        k=key_non_spec.squeeze(0),
-                        v=value_non_spec.squeeze(0),
-                        g=g_non_spec.squeeze(0),
-                        beta=beta_non_spec.squeeze(0),
-                        ssm_state=ssm_state,
-                        out_dst=prefill_out,
-                        cu_seqlens=attn_metadata.prefill_query_start_loc,
-                        state_indices=prefill_state_indices,
-                        has_initial_state=prefill_has_initial_state,
-                        req_idx=_pf_rid,
-                        start_pos=_pf_sp,
-                        layer_state=self._bi_chunk_layer_state,
-                        shared_ws=self._bi_chunk_shared_ws,
-                        is_first_gdn_layer=self._is_first_bi_gdn_layer,
                     )
                 core_attn_out_non_spec = prefill_out.unsqueeze(0)
-                last_recurrent_state = None
-            elif envs.VLLM_BATCH_INVARIANT:
-                plan = attn_metadata.flashinfer_checkpoint_plan
-                if plan is not None:
-                    (state_checkpoints,) = current_workspace_manager().get_simultaneous(
-                        self._checkpoint_buffer_spec
-                    )
-                    state_checkpoints = state_checkpoints[: plan.num_checkpoints]
-                    core_attn_out_non_spec, _ = fused_sigmoid_gating_delta_rule_update(
-                        A_log=self.A_log,
-                        a=g_non_spec,
-                        b=beta_non_spec,
-                        dt_bias=self.dt_bias,
-                        q=query_non_spec,
-                        k=key_non_spec,
-                        v=value_non_spec,
-                        initial_state=ssm_state,
-                        inplace_final_state=True,
-                        cu_seqlens=attn_metadata.prefill_query_start_loc,
-                        ssm_state_indices=prefill_state_indices,
-                        use_qk_l2norm_in_kernel=True,
-                        beta_scale=self.beta_scale,
-                        has_initial_state=prefill_has_initial_state,
-                        store_final_state_only=True,
-                        state_checkpoints=state_checkpoints,
-                        checkpoint_cu_starts=plan.cu_starts,
-                        checkpoint_every_n_tokens=plan.every_n_tokens,
-                        checkpoint_state_indices=plan.slots,
-                    )
-                    assert attn_metadata.checkpoint is not None
-                    assert attn_metadata.non_spec_query_start_loc is not None
-                    assert conv_input_non_spec is not None
-                    self._checkpoint_exporter.export(
-                        attn_metadata.checkpoint,
-                        raw_qkv=conv_input_non_spec,
-                        conv_state=conv_state,
-                        recurrent_checkpoint=state_checkpoints,
-                        recurrent_state=ssm_state,
-                        cu_seqlens=attn_metadata.non_spec_query_start_loc,
-                        recurrent_rows=plan.rows,
-                    )
-                else:
-                    core_attn_out_non_spec, _ = fused_sigmoid_gating_delta_rule_update(
-                        A_log=self.A_log,
-                        a=g_non_spec,
-                        b=beta_non_spec,
-                        dt_bias=self.dt_bias,
-                        q=query_non_spec,
-                        k=key_non_spec,
-                        v=value_non_spec,
-                        initial_state=ssm_state,
-                        inplace_final_state=True,
-                        cu_seqlens=attn_metadata.prefill_query_start_loc,
-                        ssm_state_indices=prefill_state_indices,
-                        use_qk_l2norm_in_kernel=True,
-                        beta_scale=self.beta_scale,
-                        has_initial_state=prefill_has_initial_state,
-                        store_final_state_only=True,
-                    )
                 last_recurrent_state = None
             elif self.gdn_prefill_backend == "flashinfer":
                 # Without spec decodes the prefill rows follow the peeled
@@ -3190,7 +3251,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 prefill_in_place = prefill_out is not None
             # Init cache (FlashInfer and the chunk-form kernels update it in place)
             if (
-                self.gdn_prefill_backend != "flashinfer"
+                not self._use_bi_chunk_gdn
+                and self.gdn_prefill_backend != "flashinfer"
                 and last_recurrent_state is not None
             ):
                 scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
@@ -3213,35 +3275,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     [core_attn_out_decode, core_attn_out_non_spec], dim=1
                 )
         elif attn_metadata.num_decodes > 0 and self._use_bi_chunk_gdn:
-            from vllm.third_party.flash_linear_attention.ops.gdn_bi_chunk_cuda import (
-                bi_gdn_chunk_decode,
-            )
-            q_d, k_d, v_d, g_d, b_d = fused_post_conv_prep(
-                conv_output=mixed_qkv_non_spec,
-                a=a,
-                b=b,
-                A_log=self.A_log,
-                dt_bias=self.dt_bias,
-                num_k_heads=self.num_k_heads // self.tp_size,
-                head_k_dim=self.head_k_dim,
-                head_v_dim=self.head_v_dim,
-                apply_l2norm=True,
-                output_g_exp=True,
-                beta_scale=self.beta_scale,
-            )
-            _n_dec_rows = attn_metadata.bi_non_spec_req_idx.shape[0]
-            bi_gdn_chunk_decode(
-                q_new=q_d, k_new=k_d, v_new=v_d, g_new=g_d, b_new=b_d,
-                ssm_state=ssm_state,
-                out_dst=core_attn_out[: mixed_qkv_non_spec.shape[0]],
-                req_idx=attn_metadata.bi_non_spec_req_idx,
-                start_pos=attn_metadata.bi_non_spec_start_pos,
-                q_start_loc=non_spec_query_start_loc[: _n_dec_rows + 1],
-                state_indices=non_spec_state_indices_tensor[:_n_dec_rows],
-                num_accepted=None,
-                layer_state=self._bi_chunk_layer_state,
-                shared_ws=self._bi_chunk_shared_ws,
-                is_first_gdn_layer=self._is_first_bi_gdn_layer,
+            self._run_bi_chunk_decode(
+                mixed_qkv_non_spec,
+                a,
+                b,
+                ssm_state,
+                core_attn_out[: mixed_qkv_non_spec.shape[0]],
+                attn_metadata.bi_non_spec_req_idx,
+                attn_metadata.bi_non_spec_start_pos,
+                non_spec_query_start_loc,
+                non_spec_state_indices_tensor,
+                None,
                 is_spec=False,
                 max_qlen=1,
             )
@@ -3909,6 +3953,98 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         assert isinstance(attn_metadata, GDNAttentionMetadata)
         # No zero fill in either branch: the kernels write every actual row,
         # and padding rows only feed row-wise ops (same as forward_cuda).
+        if (
+            self._use_bi_chunk_gdn_v9
+            and attn_metadata.spec_sequence_masks is not None
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decodes == 0
+            and attn_metadata.num_spec_decodes > 0
+            and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
+        ):
+            from vllm.third_party.flash_linear_attention.ops.gdn_bi_chunk_cuda import (
+                GDNBIChunkLayerState,
+                bi_gdn_chunk_decode_v9,
+                get_shared_ws,
+            )
+
+            self_kv_cache = self.kv_cache
+            conv_state = (
+                self_kv_cache[0]
+                if is_conv_state_dim_first()
+                else self_kv_cache[0].transpose(-1, -2)
+            )
+            ssm_state = self_kv_cache[1]
+            if self._bi_chunk_layer_state is None:
+                _hk = self.num_k_heads // self.tp_size
+                _hv = self.num_v_heads // self.tp_size
+                self._bi_chunk_layer_state = GDNBIChunkLayerState(
+                    self._bi_chunk_pool_size,
+                    _hk,
+                    _hv,
+                    self.head_v_dim,
+                    ssm_state.device,
+                )
+                self._bi_chunk_shared_ws = get_shared_ws(
+                    self._bi_chunk_pool_size,
+                    _hk,
+                    _hv,
+                    self.head_v_dim,
+                    ssm_state.device,
+                )
+                if self._is_first_bi_gdn_layer:
+                    self._bi_chunk_shared_ws.reset_tracking()
+
+            conv_weights = self.conv1d.weight.view(
+                self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+            )
+            n_rows = attn_metadata.bi_spec_req_idx.shape[0]
+            spec_state_indices = attn_metadata.spec_state_indices_tensor
+            assert spec_state_indices is not None
+            conv_out = causal_conv1d_update(
+                mixed_qkv,
+                conv_state,
+                conv_weights,
+                self.conv1d.bias,
+                self.activation,
+                conv_state_indices=spec_state_indices[:, 0][
+                    : attn_metadata.num_spec_decodes
+                ],
+                num_accepted_tokens=attn_metadata.num_accepted_tokens,
+                query_start_loc=attn_metadata.spec_query_start_loc,
+                max_query_len=spec_state_indices.size(-1),
+                validate_data=False,
+            )
+            _kv_tail = self_kv_cache[2] if len(self_kv_cache) == 4 else None
+            _gb_tail = self_kv_cache[3] if len(self_kv_cache) == 4 else None
+            bi_gdn_chunk_decode_v9(
+                conv_output=conv_out,
+                a=a,
+                b=b,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                beta_scale=self.beta_scale,
+                z_gate=output_gate.flatten(-2),
+                norm_weight=self.norm.weight,
+                norm_eps=self.norm.eps,
+                gate_sigmoid=(self.norm.activation == "sigmoid"),
+                ssm_state=ssm_state,
+                out_dst=core_attn_out,
+                req_idx=attn_metadata.bi_spec_req_idx,
+                start_pos=attn_metadata.bi_spec_start_pos,
+                q_start_loc=attn_metadata.spec_query_start_loc[: n_rows + 1],
+                state_indices=spec_state_indices[:n_rows],
+                num_accepted=attn_metadata.num_accepted_tokens[:n_rows]
+                if attn_metadata.num_accepted_tokens is not None
+                else None,
+                layer_state=self._bi_chunk_layer_state,
+                shared_ws=self._bi_chunk_shared_ws,
+                is_first_gdn_layer=self._is_first_bi_gdn_layer,
+                is_spec=True,
+                max_qlen=int(spec_state_indices.shape[1]),
+                kv_tail=_kv_tail,
+                gb_tail=_gb_tail,
+            )
+            return
         if (
             self._can_use_fused_gdn_mtp_decode(attn_metadata)
             and attn_metadata.num_prefills == 0
