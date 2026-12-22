@@ -223,6 +223,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         if not self.use_flashinfer and not self.is_nvfp4:
             return
         page_size = kv_cache_spec.block_size
+        self.max_model_len = vllm_config.model_config.max_model_len
         self.max_seq_len_kv = (
             cdiv(vllm_config.model_config.max_model_len, page_size) * page_size
         )
@@ -331,6 +332,11 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
                     else None
                 ),
                 num_decode_tokens=num_decode_tokens if is_prefill else 0,
+                max_active_seq_len=(
+                    int(cm.seq_lens_cpu_upper_bound[: cm.num_reqs].max().item())
+                    if cm.seq_lens_cpu_upper_bound is not None
+                    else cm.max_seq_len
+                ),
                 workspace_buffer=current_workspace_manager().get_persistent(
                     "qsa_nvfp4_primts_workspace",
                     (self._primts_ws_bytes,),

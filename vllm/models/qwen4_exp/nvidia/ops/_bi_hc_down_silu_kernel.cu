@@ -10,17 +10,17 @@
 #include <mutex>
 
 static const cudaDeviceProp* get_device_prop_local(int dev) {
-    static cudaDeviceProp props[16];
-    static bool inited[16] = {false};
-    static std::mutex mu;
-    if (dev >= 0 && dev < 16 && !inited[dev]) {
-        std::lock_guard<std::mutex> lk(mu);
-        if (!inited[dev]) {
-            cudaGetDeviceProperties(&props[dev], dev);
-            inited[dev] = true;
-        }
+  static cudaDeviceProp props[16];
+  static bool inited[16] = {false};
+  static std::mutex mu;
+  if (dev >= 0 && dev < 16 && !inited[dev]) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!inited[dev]) {
+      cudaGetDeviceProperties(&props[dev], dev);
+      inited[dev] = true;
     }
-    return &props[dev];
+  }
+  return &props[dev];
 }
 
 namespace {
@@ -353,7 +353,7 @@ struct HcShape {
 };
 
 template <typename Shape_, int BM_, int BN_, int BK_, int SPLITK_, int STAGES_,
-          int kCtas_, int kAccStages_>
+          int kCtas_, int kAccStages_, int kKSlices_ = 1>
 struct DownCfg {
   using Shape = Shape_;
   static constexpr int HC = Shape::HC, HD = Shape::HD;
@@ -361,6 +361,7 @@ struct DownCfg {
   static constexpr int BM = BM_, BN = BN_, BK = BK_;
   static constexpr int SPLITK = SPLITK_, STAGES = STAGES_;
   static constexpr int kCtas = kCtas_, kAccStages = kAccStages_;
+  static constexpr int kKSlices = kKSlices_;
   static constexpr bool kPersistent = (SPLITK == 1);
 
   // Warps 0-3: epilogue (warp 0 also allocates TMEM); 4: MMA; 5: TMA w_down;
@@ -556,44 +557,49 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
       constexpr int idesc = make_bf16_idesc(BM * kCtas, BN);
       const uint16_t mcast_mask = static_cast<uint16_t>(0x3 << (2 * kt));
 
+      constexpr int kKSlices = Cfg::kKSlices;
+      const int k_slice_blocks = k_blocks / kKSlices;
       const int leader = elect_sync();
-      int stage = 0, iter = 0;
+      int stage = 0, sub_iter = 0;
       int phase = 0;
-      for (int t = first_tile; t < num_tiles; t += tile_step, ++iter) {
-        const int acc = iter % kAccStages;
-        const int tmem_acc = tmem_base + acc * TMEM_STRIDE;
-        if constexpr (kPersistent) {
-          mbarrier_wait(&sm.tmem_empty[acc], ((iter / kAccStages) & 1) ^ 1);
-          __syncwarp();
-          tcgen05_fence_after_thread_sync();
-        }
-
-        for (int kb = 0; kb < k_blocks; ++kb) {
-          mbarrier_wait(&sm.tma_full[stage], phase);
-          __syncwarp();
-          tcgen05_fence_after_thread_sync();
-  #pragma unroll
-          for (int sub = 0; sub < Cfg::SUB_K; ++sub) {
-            const int a = smem_addr(sm.a[stage] + sub * BM * 64);
-            const int b = smem_addr(sm.b[stage] + sub * kBRows * 64);
-  #pragma unroll
-            for (int k = 0; k < 64 / UMMA_K; ++k) {
-              tcgen05_mma<kCtas>(tmem_acc, make_sw128_desc(a + 32 * k),
-                                 make_sw128_desc(b + 32 * k), idesc,
-                                 (kb | sub | k) > 0, leader);
-            }
+      for (int t = first_tile; t < num_tiles; t += tile_step) {
+        for (int sl = 0; sl < kKSlices; ++sl, ++sub_iter) {
+          const int acc = sub_iter % kAccStages;
+          const int tmem_acc = tmem_base + acc * TMEM_STRIDE;
+          if constexpr (kPersistent) {
+            mbarrier_wait(&sm.tmem_empty[acc],
+                          ((sub_iter / kAccStages) & 1) ^ 1);
+            __syncwarp();
+            tcgen05_fence_after_thread_sync();
           }
-          tcgen05_commit<kCtas>(&sm.tma_empty[stage], mcast_mask, leader);
-          advance(stage, phase);
+
+          for (int kb = 0; kb < k_slice_blocks; ++kb) {
+            mbarrier_wait(&sm.tma_full[stage], phase);
+            __syncwarp();
+            tcgen05_fence_after_thread_sync();
+  #pragma unroll
+            for (int sub = 0; sub < Cfg::SUB_K; ++sub) {
+              const int a = smem_addr(sm.a[stage] + sub * BM * 64);
+              const int b = smem_addr(sm.b[stage] + sub * kBRows * 64);
+  #pragma unroll
+              for (int k = 0; k < 64 / UMMA_K; ++k) {
+                tcgen05_mma<kCtas>(tmem_acc, make_sw128_desc(a + 32 * k),
+                                   make_sw128_desc(b + 32 * k), idesc,
+                                   (kb | sub | k) > 0, leader);
+              }
+            }
+            tcgen05_commit<kCtas>(&sm.tma_empty[stage], mcast_mask, leader);
+            advance(stage, phase);
+          }
+          tcgen05_commit<kCtas>(&sm.tmem_full[acc], mcast_mask, leader);
         }
-        tcgen05_commit<kCtas>(&sm.tmem_full[acc], mcast_mask, leader);
       }
       if constexpr (kPersistent) {
         // Drain: wait for the epilogue's last release of each accumulator, so
         // no peer arrive is still in flight when this CTA exits.
-        for (int i = 0; i < kAccStages; ++i, ++iter) {
-          mbarrier_wait(&sm.tmem_empty[iter % kAccStages],
-                        ((iter / kAccStages) & 1) ^ 1);
+        for (int i = 0; i < kAccStages; ++i, ++sub_iter) {
+          mbarrier_wait(&sm.tmem_empty[sub_iter % kAccStages],
+                        ((sub_iter / kAccStages) & 1) ^ 1);
         }
       }
     }
@@ -630,47 +636,88 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
     }
     if constexpr (kCtas == 1 && !kPersistent) barrier_cluster_wait_acquire();
 
-    int iter = 0;
-    for (int t = first_tile; t < num_tiles; t += tile_step, ++iter) {
-      const int acc = iter % kAccStages;
-      int m0, nt;
-      tile_coords(t, m0, nt);
-      const int n0 = nt * BN;
-      const int m = m0 + row;
-
-      mbarrier_wait(&sm.tmem_full[acc], (iter / kAccStages) & 1);
-      tcgen05_fence_after_thread_sync();
-      const int tmem_row = tmem_base + ((warp * 32) << 16) + acc * TMEM_STRIDE;
-
-      // tcgen05.ld is warp-collective: load all lanes, predicate the stores.
-      auto handle_chunk = [&]<int N>(int c_off) {
-        float v[N];
-        tmem_load<N>(tmem_row + c_off, v);
-        if constexpr (!kPersistent) {
-          // Column group (c_off + j) / 4; groups are kEpiRows * 16 B apart.
+    if constexpr (kPersistent && Cfg::kKSlices > 1) {
+      static_assert(COLS_PER_WARP % 16 == 0);
+      int sub_iter = 0;
+      for (int t = first_tile; t < num_tiles; t += tile_step) {
+        int m0, nt;
+        tile_coords(t, m0, nt);
+        const int n0 = nt * BN;
+        const int m = m0 + row;
+        float acc_buf[N16][16];
   #pragma unroll
-          for (int j = 0; j < N; j += 4) {
-            st_async_f32x4(epi_dst + (c_off + j) * Cfg::kEpiRows * 4,
-                           make_float4(v[j], v[j + 1], v[j + 2], v[j + 3]),
-                           epi_bar);
-          }
-        } else if (m < M) {
-          store_silu_chunk<N, Cfg::HC, Cfg::R>(lowrank, inj_out, m,
-                                               n0 + col_off + c_off, v);
+        for (int c = 0; c < N16; ++c) {
+  #pragma unroll
+          for (int j = 0; j < 16; ++j) acc_buf[c][j] = 0.0f;
         }
-      };
+        for (int sl = 0; sl < Cfg::kKSlices; ++sl, ++sub_iter) {
+          const int acc = sub_iter % kAccStages;
+          mbarrier_wait(&sm.tmem_full[acc], (sub_iter / kAccStages) & 1);
+          tcgen05_fence_after_thread_sync();
+          const int tmem_row =
+              tmem_base + ((warp * 32) << 16) + acc * TMEM_STRIDE;
   #pragma unroll
-      for (int c = 0; c < N16; ++c) {
-        handle_chunk.template operator()<16>(c * 16);
+          for (int c = 0; c < N16; ++c) {
+            float v[16];
+            tmem_load<16>(tmem_row + c * 16, v);
+  #pragma unroll
+            for (int j = 0; j < 16; ++j) acc_buf[c][j] += v[j];
+          }
+          tcgen05_fence_before_thread_sync();
+          mbarrier_arrive_relaxed<kCtas>(&sm.tmem_empty[acc]);
+        }
+        if (m < M) {
+  #pragma unroll
+          for (int c = 0; c < N16; ++c) {
+            store_silu_chunk<16, Cfg::HC, Cfg::R>(
+                lowrank, inj_out, m, n0 + col_off + c * 16, acc_buf[c]);
+          }
+        }
       }
-      if constexpr (COLS_PER_WARP % 16 == 8) {
-        handle_chunk.template operator()<8>(N16 * 16);
-      }
+    } else {
+      int iter = 0;
+      for (int t = first_tile; t < num_tiles; t += tile_step, ++iter) {
+        const int acc = iter % kAccStages;
+        int m0, nt;
+        tile_coords(t, m0, nt);
+        const int n0 = nt * BN;
+        const int m = m0 + row;
 
-      if constexpr (kPersistent) {
-        // Every epilogue thread of the pair arrives after its TMEM loads.
-        tcgen05_fence_before_thread_sync();
-        mbarrier_arrive_relaxed<kCtas>(&sm.tmem_empty[acc]);
+        mbarrier_wait(&sm.tmem_full[acc], (iter / kAccStages) & 1);
+        tcgen05_fence_after_thread_sync();
+        const int tmem_row =
+            tmem_base + ((warp * 32) << 16) + acc * TMEM_STRIDE;
+
+        // tcgen05.ld is warp-collective: load all lanes, predicate the stores.
+        auto handle_chunk = [&]<int N>(int c_off) {
+          float v[N];
+          tmem_load<N>(tmem_row + c_off, v);
+          if constexpr (!kPersistent) {
+            // Column group (c_off + j) / 4; groups are kEpiRows * 16 B apart.
+  #pragma unroll
+            for (int j = 0; j < N; j += 4) {
+              st_async_f32x4(epi_dst + (c_off + j) * Cfg::kEpiRows * 4,
+                             make_float4(v[j], v[j + 1], v[j + 2], v[j + 3]),
+                             epi_bar);
+            }
+          } else if (m < M) {
+            store_silu_chunk<N, Cfg::HC, Cfg::R>(lowrank, inj_out, m,
+                                                 n0 + col_off + c_off, v);
+          }
+        };
+  #pragma unroll
+        for (int c = 0; c < N16; ++c) {
+          handle_chunk.template operator()<16>(c * 16);
+        }
+        if constexpr (COLS_PER_WARP % 16 == 8) {
+          handle_chunk.template operator()<8>(N16 * 16);
+        }
+
+        if constexpr (kPersistent) {
+          // Every epilogue thread of the pair arrives after its TMEM loads.
+          tcgen05_fence_before_thread_sync();
+          mbarrier_arrive_relaxed<kCtas>(&sm.tmem_empty[acc]);
+        }
       }
     }
   }
@@ -747,46 +794,13 @@ CUtensorMap make_tensor_map(const void* ptr, uint64_t rows, uint64_t cols,
       CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE,
       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   TORCH_CHECK(res == CUDA_SUCCESS,
-                  "cuTensorMapEncodeTiled failed: ", static_cast<int>(res));
+              "cuTensorMapEncodeTiled failed: ", static_cast<int>(res));
   return map;
 }
 
 template <typename Cfg>
-double estimate_cost(int64_t M, int64_t sm_count) {
-  const int64_t m_groups =
-      (M + Cfg::BM * Cfg::kCtas - 1) / (Cfg::BM * Cfg::kCtas);
-  const int64_t clusters = m_groups * Cfg::NUM_N_TILES;
-  const int64_t csize = Cfg::kCtas * Cfg::SPLITK;
-
-  int64_t waves;
-  if constexpr (Cfg::SPLITK > 1) {
-    // 1-wave Push-DSMEM: leave 20% headroom for 8-GPC fragmentation when
-    // cluster_size >= 6; reject configs that spill past 1 wave.
-    const int64_t budget = (csize >= 6) ? (sm_count * 4 / 5) : sm_count;
-    if (clusters * csize > budget) return 1e30;
-    waves = 1;
-  } else {
-    const int64_t slots = std::max<int64_t>(1, sm_count / Cfg::kCtas);
-    waves = (clusters + slots - 1) / slots;
-  }
-
-  // Per-CTA TMA load (xn rows + w_down rows, per K element) bounds every tile
-  // here; the MMA side never does. The 80% budget and the split-K penalties
-  // are empirical (GB300).
-  const double k_work = double((Cfg::HD + Cfg::SPLITK - 1) / Cfg::SPLITK);
-  const double tma_work =
-      double(Cfg::BM) + double(Cfg::BN) / double(Cfg::kCtas);
-  static_assert(Cfg::BM * Cfg::BN / 128 <= Cfg::BM + Cfg::BN / Cfg::kCtas,
-                "MMA-bound tile: add an MMA term (BM*BN/128) to the cost");
-  double cost = double(waves) * k_work * tma_work;
-  if constexpr (Cfg::SPLITK > 1) cost += Cfg::kCtas == 1 ? 1.5e5 : 2.5e5;
-  return cost;
-}
-
-template <typename Cfg>
 void launch(torch::Tensor& lowrank, torch::Tensor& inj_out,
-            torch::Tensor const& xn,
-            torch::Tensor const& w_down, int64_t M,
+            torch::Tensor const& xn, torch::Tensor const& w_down, int64_t M,
             const cudaDeviceProp& prop) {
   const CUtensorMap tm_xn =
       make_tensor_map(xn.data_ptr(), M, Cfg::HD, xn.stride(0), Cfg::BM);
@@ -796,13 +810,13 @@ void launch(torch::Tensor& lowrank, torch::Tensor& inj_out,
 
   auto* kernel = hc_down_silu_kernel<Cfg>;
   constexpr size_t smem = sizeof(typename Cfg::SharedStorage);
-  TORCH_CHECK(
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           static_cast<int>(smem)) == cudaSuccess);
+  TORCH_CHECK(cudaFuncSetAttribute(kernel,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(smem)) == cudaSuccess);
   if constexpr (Cfg::kCtas * Cfg::SPLITK > 8) {
     TORCH_CHECK(cudaFuncSetAttribute(
-                        kernel, cudaFuncAttributeNonPortableClusterSizeAllowed,
-                        1) == cudaSuccess);
+                    kernel, cudaFuncAttributeNonPortableClusterSizeAllowed,
+                    1) == cudaSuccess);
   }
 
   const int64_t m_groups =
@@ -845,95 +859,55 @@ void launch(torch::Tensor& lowrank, torch::Tensor& inj_out,
                          static_cast<int>(M), xn_fits_l2) == cudaSuccess);
 }
 
-template <typename... Cfgs>
-void dispatch_best(torch::Tensor& lowrank,
-                   torch::Tensor& inj_out,
-                   torch::Tensor const& xn,
-                   torch::Tensor const& w_down, int64_t M,
-                   const cudaDeviceProp& prop) {
-  using LaunchFn =
-      void (*)(torch::Tensor&, torch::Tensor&,
-               torch::Tensor const&, torch::Tensor const&,
-               int64_t, const cudaDeviceProp&);
-  const double costs[] = {estimate_cost<Cfgs>(M, prop.multiProcessorCount)...};
-  const LaunchFn fns[] = {&launch<Cfgs>...};
-  const int best = static_cast<int>(
-      std::min_element(costs, costs + sizeof...(Cfgs)) - costs);
-  fns[best](lowrank, inj_out, xn, w_down, M, prop);
-}
+void bi_hc_down_silu_cuda(torch::Tensor lowrank, torch::Tensor inj_out,
+                          torch::Tensor xn, torch::Tensor w_down) {
+  TORCH_CHECK(lowrank.scalar_type() == torch::kBFloat16 &&
+              inj_out.scalar_type() == torch::kBFloat16 &&
+              xn.scalar_type() == torch::kBFloat16 &&
+              w_down.scalar_type() == torch::kBFloat16);
+  TORCH_CHECK(lowrank.dim() == 2 && inj_out.dim() == 2 && xn.dim() == 2 &&
+              w_down.dim() == 2);
+  const int64_t M = xn.size(0);
+  if (M == 0) return;
+  TORCH_CHECK(xn.stride(1) == 1 && (xn.stride(0) % 8 == 0));
+  TORCH_CHECK(w_down.is_contiguous() && lowrank.is_contiguous() &&
+              inj_out.is_contiguous());
+  const int32_t dev = xn.get_device();
+  c10::cuda::CUDAGuard device_guard(dev);
+  const cudaDeviceProp* prop = get_device_prop_local(dev);
+  TORCH_CHECK(prop->major == 10, "bi_hc_down_silu requires SM100");
+  const int64_t hd = xn.size(1);
+  const int64_t rank = lowrank.size(1);
+  TORCH_CHECK(w_down.size(1) == hd && w_down.size(0) >= rank + 4);
+  TORCH_CHECK(lowrank.size(0) == M && inj_out.size(0) == M &&
+              inj_out.size(1) == 4);
 
-
-void bi_hc_down_silu_cuda(
-    torch::Tensor lowrank,
-    torch::Tensor inj_out,
-    torch::Tensor xn,
-    torch::Tensor w_down,
-    int mode
-) {
-    TORCH_CHECK(lowrank.scalar_type() == torch::kBFloat16 &&
-                inj_out.scalar_type() == torch::kBFloat16 &&
-                xn.scalar_type() == torch::kBFloat16 &&
-                w_down.scalar_type() == torch::kBFloat16);
-    TORCH_CHECK(lowrank.dim() == 2 && inj_out.dim() == 2 && xn.dim() == 2 && w_down.dim() == 2);
-    const int64_t M = xn.size(0);
-    if (M == 0) return;
-    TORCH_CHECK(xn.stride(1) == 1 && (xn.stride(0) % 8 == 0));
-    TORCH_CHECK(w_down.is_contiguous() && lowrank.is_contiguous() && inj_out.is_contiguous());
-    const int32_t dev = xn.get_device();
-    c10::cuda::CUDAGuard device_guard(dev);
-    const cudaDeviceProp* prop = get_device_prop_local(dev);
-    TORCH_CHECK(prop->major == 10, "bi_hc_down_silu requires SM100");
-    const int64_t hd = xn.size(1);
-    const int64_t rank = lowrank.size(1);
-    TORCH_CHECK(w_down.size(1) == hd && w_down.size(0) >= rank + 4);
-    TORCH_CHECK(lowrank.size(0) == M && inj_out.size(0) == M && inj_out.size(1) == 4);
-
-    // Fixed SPLITK & BK per shape across ALL M=1..16384, M-adaptive (BM, BN, kAccStages)
-    // -> 100% 0-bit batch-invariant (identical K-reduction tree) at full BI=0 speed!
-    if (hd == 4 * 2048 && rank == 256) {
-        using S = HcShape<4, 2048, 256>;
-        if (mode == 101) {
-            // Fixed SPLITK=1, BK=64, M-adaptive BM/BN/kAccStages
-            dispatch_best<DownCfg<S, 64, 96, 64, 1, 12, 2, 1>,
-                          DownCfg<S, 64, 144, 64, 1, 11, 2, 1>,
-                          DownCfg<S, 128, 96, 64, 1, 9, 2, 2>,
-                          DownCfg<S, 128, 144, 64, 1, 8, 2, 2>>(lowrank, inj_out, xn, w_down, M, *prop);
-        } else if (mode == 102) {
-            // Fixed SPLITK=2, BK=64, M-adaptive BM/BN
-            dispatch_best<DownCfg<S, 64, 96, 64, 2, 12, 2, 1>,
-                          DownCfg<S, 64, 144, 64, 2, 9, 2, 1>,
-                          DownCfg<S, 128, 144, 64, 2, 6, 2, 1>>(lowrank, inj_out, xn, w_down, M, *prop);
-        } else if (mode == 104) {
-            // Fixed SPLITK=4, BK=64: 64x96 for decode M<=256 (7.4us!), 128x144 for prefill M>256
-            if (M > 256) {
-                launch<DownCfg<S, 128, 144, 64, 4, 6, 2, 1>>(lowrank, inj_out, xn, w_down, M, *prop);
-            } else {
-                launch<DownCfg<S, 64, 96, 64, 4, 12, 2, 1>>(lowrank, inj_out, xn, w_down, M, *prop);
-            }
-        } else if (mode == 4) {
-            launch<DownCfg<S, 64, 96, 64, 4, 12, 2, 1>>(lowrank, inj_out, xn, w_down, M, *prop);
-        } else if (mode == 1) {
-            launch<DownCfg<S, 128, 144, 64, 1, 8, 2, 2>>(lowrank, inj_out, xn, w_down, M, *prop);
-        } else {
-            dispatch_best<DownCfg<S, 64, 96, 64, 1, 12, 2, 1>,
-                          DownCfg<S, 64, 144, 64, 1, 11, 2, 1>,
-                          DownCfg<S, 128, 96, 64, 1, 9, 2, 2>,
-                          DownCfg<S, 128, 144, 64, 1, 8, 2, 2>>(lowrank, inj_out, xn, w_down, M, *prop);
-        }
-    } else if (hd == 4 * 2560 && rank == 320) {
-        using S = HcShape<4, 2560, 320>;
-        if (mode == 16) {
-            launch<DownCfg<S, 128, 48, 128, 16, 4, 1, 1>>(lowrank, inj_out, xn, w_down, M, *prop);
-        } else {
-            launch<DownCfg<S, 128, 48, 128, 8, 4, 1, 1>>(lowrank, inj_out, xn, w_down, M, *prop);
-        }
+  // Fixed SPLITK=4, BK=64 across all M=1..16384 -> identical K-reduction tree
+  // (0-bit BI).
+  if (hd == 4 * 2048 && rank == 256) {
+    using S = HcShape<4, 2048, 256>;
+    if (M > 2048) {
+      launch<DownCfg<S, 128, 144, 64, 1, 6, 2, 2, 4>>(lowrank, inj_out, xn,
+                                                      w_down, M, *prop);
+    } else if (M > 256) {
+      launch<DownCfg<S, 128, 144, 64, 4, 6, 2, 1, 1>>(lowrank, inj_out, xn,
+                                                      w_down, M, *prop);
     } else {
-        TORCH_CHECK(false, "unsupported HC shape: HD=", hd, " rank=", rank);
+      launch<DownCfg<S, 64, 48, 64, 4, 10, 2, 1, 1>>(lowrank, inj_out, xn,
+                                                     w_down, M, *prop);
     }
+  } else if (hd == 4 * 2560 && rank == 320) {
+    using S = HcShape<4, 2560, 320>;
+    launch<DownCfg<S, 128, 48, 128, 8, 4, 1, 1>>(lowrank, inj_out, xn, w_down,
+                                                 M, *prop);
+  } else {
+    TORCH_CHECK(false, "unsupported HC shape: HD=", hd, " rank=", rank);
+  }
 }
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("bi_hc_down_silu", &bi_hc_down_silu_cuda, "Batch-invariant fixed-SPLITK SM100 hc_down_silu");
+  m.def("bi_hc_down_silu", &bi_hc_down_silu_cuda,
+        "Batch-invariant fixed-SPLITK SM100 hc_down_silu");
 }

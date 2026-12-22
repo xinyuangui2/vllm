@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVFP4 KV cache store and FlashInfer PrimTS attention for Qwen4Exp QSA."""
 
+import os
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
@@ -10,7 +11,6 @@ from typing import Any
 import torch
 
 import vllm.envs as envs
-
 from vllm.logger import init_logger
 from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import _sigmoid_gate_mul_kernel
 from vllm.platforms import current_platform
@@ -135,8 +135,15 @@ class QSAPrimTSMetadata:
     workspace_buffer: torch.Tensor
     cache_group: tuple[str, ...] = ()
     bi_exact_group: bool = False
+    bi_superblock128: bool = False
     bi_split_decode_tokens: int = 0
+    bi_dense_rows: tuple[int, ...] = ()
+    bi_sparse_rows: tuple[int, ...] = ()
+    bi_dense_contiguous: tuple[int, int] | None = None
+    bi_sparse_contiguous: tuple[int, int] | None = None
     _qo_indptr: torch.Tensor | None = None
+    _bi_dense_idx_t: torch.Tensor | None = None
+    _bi_sparse_idx_t: torch.Tensor | None = None
 
     @property
     def qo_indptr(self) -> torch.Tensor | None:
@@ -268,6 +275,46 @@ def qsa_nvfp4_max_workspace_size(
             max_num_batched_tokens, cdiv(max_num_batched_tokens, g) + max_num_seqs
         )
         sizes.append(_ws(max_num_batched_tokens, routes, g, False))
+    if envs.VLLM_BATCH_INVARIANT and compress_ratio == 4:
+        _sb_g = 8 if os.environ.get("VLLM_BI_QSA_SB128_GROUP", "8") == "8" else 16
+        _sb_seq = min(max_seq_len, 16384)
+        if _sb_g * (block_topk + 1) >= 4096:
+            sizes.append(
+                qsa_nvfp4_workspace_size(
+                    max_decode_tokens,
+                    max_decode_tokens,
+                    _sb_g,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    page_size,
+                    _sb_seq,
+                    block_topk,
+                    compress_ratio,
+                    device,
+                    False,
+                )
+            )
+            _sb_pf_routes = min(
+                max_num_batched_tokens,
+                cdiv(max_num_batched_tokens, _sb_g) + max_num_seqs,
+            )
+            sizes.append(
+                qsa_nvfp4_workspace_size(
+                    max_num_batched_tokens,
+                    _sb_pf_routes,
+                    _sb_g,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    page_size,
+                    _sb_seq,
+                    block_topk,
+                    compress_ratio,
+                    device,
+                    False,
+                )
+            )
     return cdiv(max(sizes, default=0), 256) * 256
 
 
@@ -290,6 +337,7 @@ def build_qsa_nvfp4_primts_metadata(
     cache_group: tuple[str, ...] = (),
     seq_lens_cpu: list[int] | None = None,
     num_decode_tokens: int = 0,
+    max_active_seq_len: int | None = None,
 ) -> QSAPrimTSMetadata:
     from flashinfer.attention.prims_ts import (
         decode as primts_decode,
@@ -334,71 +382,130 @@ def build_qsa_nvfp4_primts_metadata(
                 kv_block_size=compress_ratio,
             )
     bi_exact_group = False
+    bi_superblock128 = False
     bi_split_decode_tokens = 0
+    bi_dense_rows: tuple[int, ...] = ()
+    bi_sparse_rows: tuple[int, ...] = ()
+    bi_dense_contiguous: tuple[int, int] | None = None
+    bi_sparse_contiguous: tuple[int, int] | None = None
     if envs.VLLM_BATCH_INVARIANT:
-        # For prefill tokens with pos < block_topk * compress_ratio (<= 8192),
-        # all tokens inside the same compress_ratio-sized block share identical
-        # dense causal block_ids [0..pos//compress_ratio]. Grouping up to 8
-        # tokens aligned within each compress_ratio block is 0-bit identical to
-        # group=1 and ~4x faster on SM100 PrimTS!
-        # In mixed chunked-prefill+decode batches (num_decode_tokens > 0), decode
-        # tokens [:num_decode_tokens] may have seq_len > 8192 while prefill tokens
-        # [num_decode_tokens:] have seq_len <= 8192 -> split into g=1 decode + g=8 prefill!
-        dense_limit = block_topk * compress_ratio
-        if (
-            is_prefill
+        eff_max_seq = (
+            max_active_seq_len if max_active_seq_len is not None else max_seq_len
+        )
+        _sb_g = 8 if os.environ.get("VLLM_BI_QSA_SB128_GROUP", "8") == "8" else 16
+        can_sb128 = (
+            compress_ratio == 4
+            and (page_size % 4 == 0)
+            and eff_max_seq <= 16384
+            and (_sb_g * (block_topk + 1) >= cdiv(eff_max_seq, 4))
             and rows == query_offsets[-1]
-            and lengths
+            and bool(lengths)
             and min(lengths) > 0
-            and seq_lens_cpu is not None
-            and len(seq_lens_cpu) == len(lengths)
-            and rows - num_decode_tokens >= 16
-        ):
-            pf_reqs = [
-                (a, b, s_len)
-                for (a, b), s_len in zip(zip(query_offsets, query_offsets[1:]), seq_lens_cpu)
-                if a >= num_decode_tokens
-            ]
-            if pf_reqs and pf_reqs[0][0] == num_decode_tokens and max(s for _, _, s in pf_reqs) <= dense_limit:
-                group = 8
-                bi_exact_group = True
-                bi_split_decode_tokens = num_decode_tokens
-                bi_off: list[int] = []
-                for a, b, s_len in pf_reqs:
-                    q_len = b - a
-                    pos = s_len - q_len
-                    cur = a - num_decode_tokens
-                    end = b - num_decode_tokens
-                    while cur < end:
-                        bi_off.append(cur)
-                        rem_blk = compress_ratio - (pos % compress_ratio)
-                        step = min(8, rem_blk, end - cur)
-                        cur += step
-                        pos += step
-                bi_off.append(rows - num_decode_tokens)
-                offsets = tuple(bi_off)
-                routes = len(offsets) - 1
-                query_layout = offsets
-            else:
-                group = 1
-                offsets = ()
-                routes = rows
-                query_layout = (
-                    (lengths[0],)
-                    if lengths and min(lengths) == max(lengths) and lengths[0] > 0
-                    else offsets
-                )
-        else:
-            group = 1
-            offsets = ()
-            routes = rows
+        )
+        if can_sb128:
+            group = _sb_g
+            bi_exact_group = True
+            bi_superblock128 = True
+            offsets = tuple(
+                row
+                for a, b in zip(query_offsets, query_offsets[1:])
+                for row in range(a, b, _sb_g)
+            ) + (rows,)
+            routes = len(offsets) - 1
             query_layout = (
                 (lengths[0],)
                 if lengths and min(lengths) == max(lengths) and lengths[0] > 0
                 else offsets
             )
+        else:
+            dense_limit = block_topk * compress_ratio
+            pf_reqs = (
+                [
+                    (a, b, s_len)
+                    for (a, b), s_len in zip(
+                        zip(query_offsets, query_offsets[1:]), seq_lens_cpu
+                    )
+                    if a >= num_decode_tokens
+                ]
+                if (
+                    is_prefill
+                    and rows == query_offsets[-1]
+                    and lengths
+                    and min(lengths) > 0
+                    and seq_lens_cpu is not None
+                    and len(seq_lens_cpu) == len(lengths)
+                    and rows - num_decode_tokens >= 16
+                )
+                else []
+            )
+            if pf_reqs and pf_reqs[0][0] == num_decode_tokens:
+                dense_spans: list[tuple[int, int, int]] = []
+                sparse_spans: list[tuple[int, int]] = []
+                total_dense = 0
+                for a, b, s_len in pf_reqs:
+                    pos0 = s_len - (b - a)
+                    rel_a, rel_b = a - num_decode_tokens, b - num_decode_tokens
+                    if pos0 >= dense_limit:
+                        sparse_spans.append((rel_a, rel_b))
+                    elif s_len <= dense_limit:
+                        dense_spans.append((rel_a, rel_b, pos0))
+                        total_dense += rel_b - rel_a
+                    else:
+                        n_d = dense_limit - pos0
+                        dense_spans.append((rel_a, rel_a + n_d, pos0))
+                        sparse_spans.append((rel_a + n_d, rel_b))
+                        total_dense += n_d
+
+                if total_dense >= 16:
+                    group = 8
+                    bi_exact_group = True
+                    bi_split_decode_tokens = num_decode_tokens
+                    bi_off: list[int] = []
+                    compact_cur = 0
+                    for rel_a, rel_b, pos0 in dense_spans:
+                        pos = pos0
+                        rem = rel_b - rel_a
+                        while rem > 0:
+                            bi_off.append(compact_cur)
+                            step = min(8, compress_ratio - (pos % compress_ratio), rem)
+                            compact_cur += step
+                            pos += step
+                            rem -= step
+                    bi_off.append(total_dense)
+                    offsets = tuple(bi_off)
+                    routes = len(offsets) - 1
+                    query_layout = offsets
+
+                    if sparse_spans:
+                        if len(dense_spans) == 1:
+                            bi_dense_contiguous = (dense_spans[0][0], dense_spans[0][1])
+                        else:
+                            d_list: list[int] = []
+                            for s0, s1, _ in dense_spans:
+                                d_list.extend(range(s0, s1))
+                            bi_dense_rows = tuple(d_list)
+                        if len(sparse_spans) == 1:
+                            bi_sparse_contiguous = sparse_spans[0]
+                        else:
+                            sp_list: list[int] = []
+                            for s0, s1 in sparse_spans:
+                                sp_list.extend(range(s0, s1))
+                            bi_sparse_rows = tuple(sp_list)
+                else:
+                    group, offsets, routes = 1, (), rows
+                    query_layout = (
+                        (lengths[0],)
+                        if lengths and min(lengths) == max(lengths) and lengths[0] > 0
+                        else offsets
+                    )
+            else:
+                group, offsets, routes = 1, (), rows
+                query_layout = (
+                    (lengths[0],)
+                    if lengths and min(lengths) == max(lengths) and lengths[0] > 0
+                    else offsets
+                )
     else:
-        # Empty requests and padded rows do not have request-aligned query groups.
         if rows != query_offsets[-1] or not lengths or min(lengths) == 0:
             group = 1
         offsets = (
@@ -412,7 +519,6 @@ def build_qsa_nvfp4_primts_metadata(
             else ()
         )
         routes = len(offsets) - 1 if offsets else rows
-        # Only uniform request boundaries can be recovered from rows/query_len.
         query_layout = (
             (lengths[0],)
             if lengths and min(lengths) == max(lengths) and lengths[0] > 0
@@ -430,7 +536,12 @@ def build_qsa_nvfp4_primts_metadata(
         workspace_buffer,
         cache_group,
         bi_exact_group,
+        bi_superblock128,
         bi_split_decode_tokens,
+        bi_dense_rows,
+        bi_sparse_rows,
+        bi_dense_contiguous,
+        bi_sparse_contiguous,
     )
 
 
@@ -511,46 +622,139 @@ def qsa_nvfp4_primts_attention(
     *,
     force_single_query: bool = False,
 ) -> None:
-    if (
-        envs.VLLM_BATCH_INVARIANT
-        and metadata.bi_exact_group
-        and metadata.bi_split_decode_tokens > 0
-        and not force_single_query
-    ):
-        d = metadata.bi_split_decode_tokens
-        # 1. Decode slice [:d] with strict group=1 (safe for any seq_len > 8192!)
-        qsa_nvfp4_primts_attention(
-            q[:d], k, v, block_ids[:d], table, token_to_req[:d], positions[:d],
-            metadata, compress_ratio, is_prefill, out[:d], gate[:d],
-            force_single_query=True,
+    _bi_scatter_out = None
+    if envs.VLLM_BATCH_INVARIANT and metadata.bi_exact_group and not force_single_query:
+        if metadata.bi_split_decode_tokens > 0:
+            d = metadata.bi_split_decode_tokens
+            qsa_nvfp4_primts_attention(
+                q[:d],
+                k,
+                v,
+                block_ids[:d],
+                table,
+                token_to_req[:d],
+                positions[:d],
+                metadata,
+                compress_ratio,
+                is_prefill,
+                out[:d],
+                gate[:d],
+                force_single_query=True,
+            )
+            q, block_ids, token_to_req, positions, out, gate = (
+                q[d:],
+                block_ids[d:],
+                token_to_req[d:],
+                positions[d:],
+                out[d:],
+                gate[d:],
+            )
+        has_mixed_sparse = metadata.bi_sparse_contiguous is not None or bool(
+            metadata.bi_sparse_rows
         )
-        # 2. Prefill slice [d:] with exact block-16 aligned group=8 (all pos < 8192!)
-        q = q[d:]
-        block_ids = block_ids[d:]
-        token_to_req = token_to_req[d:]
-        positions = positions[d:]
-        out = out[d:]
-        gate = gate[d:]
+        if has_mixed_sparse:
+            # 1) Sparse tokens (pos >= dense_limit) -> exact single-query PrimTS(group=1)
+            if metadata.bi_sparse_contiguous is not None:
+                s0, s1 = metadata.bi_sparse_contiguous
+                qsa_nvfp4_primts_attention(
+                    q[s0:s1],
+                    k,
+                    v,
+                    block_ids[s0:s1],
+                    table,
+                    token_to_req[s0:s1],
+                    positions[s0:s1],
+                    metadata,
+                    compress_ratio,
+                    is_prefill,
+                    out[s0:s1],
+                    gate[s0:s1],
+                    force_single_query=True,
+                )
+            else:
+                if metadata._bi_sparse_idx_t is None:
+                    metadata._bi_sparse_idx_t = torch.tensor(
+                        metadata.bi_sparse_rows, dtype=torch.long, device=q.device
+                    )
+                s_idx = metadata._bi_sparse_idx_t
+                out_sp = torch.empty(
+                    (s_idx.numel(), q.shape[1], q.shape[2]),
+                    dtype=out.dtype,
+                    device=out.device,
+                )
+                qsa_nvfp4_primts_attention(
+                    q.index_select(0, s_idx),
+                    k,
+                    v,
+                    block_ids.index_select(0, s_idx),
+                    table,
+                    token_to_req.index_select(0, s_idx),
+                    positions.index_select(0, s_idx),
+                    metadata,
+                    compress_ratio,
+                    is_prefill,
+                    out_sp,
+                    gate.index_select(0, s_idx),
+                    force_single_query=True,
+                )
+                out.index_copy_(0, s_idx, out_sp)
+
+            # 2) Dense tokens (pos < dense_limit) -> exact grouped PrimTS(group=8)
+            if metadata.bi_dense_contiguous is not None:
+                d0, d1 = metadata.bi_dense_contiguous
+                q, block_ids, token_to_req, positions, out, gate = (
+                    q[d0:d1],
+                    block_ids[d0:d1],
+                    token_to_req[d0:d1],
+                    positions[d0:d1],
+                    out[d0:d1],
+                    gate[d0:d1],
+                )
+            else:
+                if metadata._bi_dense_idx_t is None:
+                    metadata._bi_dense_idx_t = torch.tensor(
+                        metadata.bi_dense_rows, dtype=torch.long, device=q.device
+                    )
+                d_idx = metadata._bi_dense_idx_t
+                out_dn = torch.empty(
+                    (d_idx.numel(), q.shape[1], q.shape[2]),
+                    dtype=out.dtype,
+                    device=out.device,
+                )
+                q = q.index_select(0, d_idx)
+                block_ids = block_ids.index_select(0, d_idx)
+                token_to_req = token_to_req.index_select(0, d_idx)
+                positions = positions.index_select(0, d_idx)
+                gate = gate.index_select(0, d_idx)
+                _bi_scatter_out = (out, d_idx, out_dn)
+                out = out_dn
     rows, q_heads, dim = q.shape
     _, page, kv_heads, _ = k.shape
     max_seq_len = metadata.max_seq_len
     topk = block_ids.shape[1]
     k_hnd, v_hnd = k.transpose(1, 2), v.transpose(1, 2)
     splits = (not is_prefill) and (not envs.VLLM_BATCH_INVARIANT)
-    bi_single = force_single_query or (envs.VLLM_BATCH_INVARIANT and not metadata.bi_exact_group)
+    bi_single = force_single_query or (
+        envs.VLLM_BATCH_INVARIANT and not metadata.bi_exact_group
+    )
     group = 1 if bi_single else metadata.group
     routes = rows if bi_single else metadata.routes
     if group == 1:
         q = q.view(rows, 1, 1, q_heads, dim)
     primts_out = out.view_as(q)
 
+    plan_max_seq_len = (
+        min(max_seq_len, 16384)
+        if (metadata.bi_superblock128 and not force_single_query)
+        else max_seq_len
+    )
     key = (
         metadata.cache_group,
         q.device,
         k.data_ptr(),
         v.data_ptr(),
         table.shape,
-        max_seq_len,
+        plan_max_seq_len,
         page,
         q_heads,
         kv_heads,
@@ -583,7 +787,7 @@ def qsa_nvfp4_primts_attention(
             kv_heads,
             dim,
             page,
-            max_seq_len,
+            plan_max_seq_len,
             topk,
             compress_ratio,
             q.device,
@@ -597,8 +801,18 @@ def qsa_nvfp4_primts_attention(
         if size > buf.numel():
             if metadata.bi_exact_group and not force_single_query:
                 qsa_nvfp4_primts_attention(
-                    q, k, v, block_ids, table, token_to_req, positions,
-                    metadata, compress_ratio, is_prefill, out, gate,
+                    q,
+                    k,
+                    v,
+                    block_ids,
+                    table,
+                    token_to_req,
+                    positions,
+                    metadata,
+                    compress_ratio,
+                    is_prefill,
+                    out,
+                    gate,
                     force_single_query=True,
                 )
                 return
@@ -620,7 +834,7 @@ def qsa_nvfp4_primts_attention(
             compress_ratio,
             page,
             topk,
-            max_seq_len,
+            plan_max_seq_len,
             device=q.device,
             workspace_buffer=workspace_buffer,
             group_size=group,
@@ -643,18 +857,57 @@ def qsa_nvfp4_primts_attention(
     else:
         plans.move_to_end(key)
 
-    plan.wrapper.run(
-        q,
-        (k_hnd, v_hnd),
-        table,
-        block_ids,
-        token_to_req,
-        positions,
-        qo_indptr=plan.offsets,
-        sm_scale=dim**-0.5,
-        v_scale=1.0,
-        out=primts_out,
-    )
+    if metadata.bi_superblock128 and not force_single_query:
+        from .bi_qsa_topk_cuda import bi_qsa_superblock128_meta
+
+        if plan.wrapper._prepared_plan is None:
+            plan.wrapper.run(
+                q,
+                (k_hnd, v_hnd),
+                table,
+                block_ids,
+                token_to_req,
+                positions,
+                qo_indptr=plan.offsets,
+                sm_scale=dim**-0.5,
+                v_scale=1.0,
+                out=primts_out,
+            )
+        _prep = plan.wrapper._prepared_plan
+        _mp = _prep._metadata_plan
+        bi_qsa_superblock128_meta(
+            block_ids,
+            table,
+            token_to_req,
+            positions,
+            plan.offsets,
+            _mp.q_token_kv_block_sparse_page_indices,
+            _mp.q_token_kv_block_sparse_page_memberships,
+            _mp.seq_lens,
+            page,
+            min(max_seq_len, 16384),
+            group,
+        )
+        _prep._attention_plan._run_unchecked(
+            q,
+            primts_out,
+            dim**-0.5,
+            1.0,
+            None,
+        )
+    else:
+        plan.wrapper.run(
+            q,
+            (k_hnd, v_hnd),
+            table,
+            block_ids,
+            token_to_req,
+            positions,
+            qo_indptr=plan.offsets,
+            sm_scale=dim**-0.5,
+            v_scale=1.0,
+            out=primts_out,
+        )
     if torch.cuda.is_current_stream_capturing():
         plan.captured = True
     _sigmoid_gate_mul_kernel[(cdiv(out.numel(), 2048),)](
@@ -665,6 +918,9 @@ def qsa_nvfp4_primts_attention(
         launch_pdl=current_platform.is_arch_support_pdl(),
         num_warps=4,
     )
+    if _bi_scatter_out is not None:
+        _orig_out, _d_idx, _out_dn = _bi_scatter_out
+        _orig_out.index_copy_(0, _d_idx, _out_dn)
     logger.info_once("Qwen4Exp QSA is using PrimTS with inline QAT NVFP4 KV.")
 
 
