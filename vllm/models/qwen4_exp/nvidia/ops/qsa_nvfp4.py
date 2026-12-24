@@ -811,6 +811,10 @@ def qsa_nvfp4_primts_attention(
                     gate,
                     force_single_query=True,
                 )
+                if _bi_scatter_out is not None:
+                    # `out` holds the gathered dense rows: copy them back.
+                    _orig_out, _d_idx, _out_dn = _bi_scatter_out
+                    _orig_out.index_copy_(0, _d_idx, _out_dn)
                 return
             raise RuntimeError(
                 f"PrimTS workspace ({buf.numel()} B) smaller than required ({size} B)"
