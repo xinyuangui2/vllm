@@ -227,6 +227,15 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         self.max_seq_len_kv = (
             cdiv(vllm_config.model_config.max_model_len, page_size) * page_size
         )
+        if (
+            self.is_nvfp4
+            and envs.VLLM_BATCH_INVARIANT
+            and self.max_model_len <= 16384 < self.max_seq_len_kv
+        ):
+            # The length selects the batch-invariant attention path. Large pages
+            # (2112 tokens with GDN layers) must not round it past the limit of
+            # superblock128: a trainer has other pages and the same max_model_len.
+            self.max_seq_len_kv = 16384
         scheduler_config = vllm_config.scheduler_config
         self.num_heads = num_heads
         self.block_topk = block_topk
