@@ -602,6 +602,10 @@ def qsa_nvfp4_paged_attention(
     )
 
 
+# PrimTS launches one route per slot of CUDA grid z.
+_MAX_ROUTES_PER_LAUNCH = 65535
+
+
 def qsa_nvfp4_primts_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -735,6 +739,26 @@ def qsa_nvfp4_primts_attention(
     )
     group = 1 if bi_single else metadata.group
     routes = rows if bi_single else metadata.routes
+    if group == 1 and rows > _MAX_ROUTES_PER_LAUNCH:
+        # Each query is its own route, so the split does not change its bits.
+        for start in range(0, rows, _MAX_ROUTES_PER_LAUNCH):
+            part = slice(start, start + _MAX_ROUTES_PER_LAUNCH)
+            qsa_nvfp4_primts_attention(
+                q[part],
+                k,
+                v,
+                block_ids[part],
+                table,
+                token_to_req[part],
+                positions[part],
+                metadata,
+                compress_ratio,
+                is_prefill,
+                out[part],
+                gate[part],
+                force_single_query=True,
+            )
+        return
     if group == 1:
         q = q.view(rows, 1, 1, q_heads, dim)
     primts_out = out.view_as(q)
