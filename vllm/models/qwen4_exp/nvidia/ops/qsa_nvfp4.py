@@ -275,10 +275,9 @@ def qsa_nvfp4_max_workspace_size(
             max_num_batched_tokens, cdiv(max_num_batched_tokens, g) + max_num_seqs
         )
         sizes.append(_ws(max_num_batched_tokens, routes, g, False))
-    if envs.VLLM_BATCH_INVARIANT and compress_ratio == 4:
+    if envs.VLLM_BATCH_INVARIANT and compress_ratio == 4 and max_seq_len <= 16384:
         _sb_g = 8 if os.environ.get("VLLM_BI_QSA_SB128_GROUP", "8") == "8" else 16
-        _sb_seq = min(max_seq_len, 16384)
-        if _sb_g * (block_topk + 1) >= 4096:
+        if _sb_g * (block_topk + 1) >= cdiv(max_seq_len, 4):
             sizes.append(
                 qsa_nvfp4_workspace_size(
                     max_decode_tokens,
@@ -288,7 +287,7 @@ def qsa_nvfp4_max_workspace_size(
                     num_kv_heads,
                     head_dim,
                     page_size,
-                    _sb_seq,
+                    max_seq_len,
                     block_topk,
                     compress_ratio,
                     device,
@@ -308,7 +307,7 @@ def qsa_nvfp4_max_workspace_size(
                     num_kv_heads,
                     head_dim,
                     page_size,
-                    _sb_seq,
+                    max_seq_len,
                     block_topk,
                     compress_ratio,
                     device,
@@ -337,7 +336,6 @@ def build_qsa_nvfp4_primts_metadata(
     cache_group: tuple[str, ...] = (),
     seq_lens_cpu: list[int] | None = None,
     num_decode_tokens: int = 0,
-    max_active_seq_len: int | None = None,
 ) -> QSAPrimTSMetadata:
     from flashinfer.attention.prims_ts import (
         decode as primts_decode,
@@ -389,15 +387,13 @@ def build_qsa_nvfp4_primts_metadata(
     bi_dense_contiguous: tuple[int, int] | None = None
     bi_sparse_contiguous: tuple[int, int] | None = None
     if envs.VLLM_BATCH_INVARIANT:
-        eff_max_seq = (
-            max_active_seq_len if max_active_seq_len is not None else max_seq_len
-        )
         _sb_g = 8 if os.environ.get("VLLM_BI_QSA_SB128_GROUP", "8") == "8" else 16
+        # Gate superblock128 on static max_seq_len (not per-batch active len) for CUDA graph & BI safety.
         can_sb128 = (
             compress_ratio == 4
             and (page_size % 4 == 0)
-            and eff_max_seq <= 16384
-            and (_sb_g * (block_topk + 1) >= cdiv(eff_max_seq, 4))
+            and max_seq_len <= 16384
+            and (_sb_g * (block_topk + 1) >= cdiv(max_seq_len, 4))
             and rows == query_offsets[-1]
             and bool(lengths)
             and min(lengths) > 0
