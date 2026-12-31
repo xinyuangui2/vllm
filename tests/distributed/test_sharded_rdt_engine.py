@@ -27,7 +27,9 @@ from tests.model_executor.model_loader.test_load_plan import (
     _toy_model,
 )
 from vllm.distributed.weight_transfer.sharded_common import (
+    TRAILER_BYTES,
     ShardedRouter,
+    bucket_checksum,
     gather_units,
 )
 from vllm.distributed.weight_transfer.sharded_engine import _Bucket
@@ -135,6 +137,7 @@ class _Fleet:
         consumer_id=0,
         num_consumers=1,
         servers=None,
+        verify_checksums=False,
     ):
         owners = owners or {}
         owner_sets: list[list[int]] = []
@@ -158,6 +161,8 @@ class _Fleet:
                 arena_bytes=1 << 22,
                 bucket_bytes=buffer_bytes,
                 stall_timeout_s=5,
+                rank=p,
+                verify_checksums=verify_checksums,
             )
             for p in range(num_producers)
         ]
@@ -186,6 +191,7 @@ class _Fleet:
                 num_consumers=num_consumers,
                 buffer_bytes=buffer_bytes,
                 num_buffers=num_buffers,
+                verify_checksums=verify_checksums,
                 **_metas_info(shapes),
             )
         )
@@ -252,13 +258,17 @@ def _tp(monkeypatch, rank, size):
 # ------------------------------------------------------------ byte equality
 
 
+@pytest.mark.parametrize("verify_checksums", [False, True])
 @pytest.mark.parametrize("buffer_bytes", [24, 64, 1 << 20])
-def test_toy_loaders_equal_cold_start(monkeypatch, buffer_bytes):
+def test_toy_loaders_equal_cold_start(monkeypatch, buffer_bytes, verify_checksums):
     """Transpose (strided), tied alias (not pulled), cast (direct), step slice
     (fallback), embedding; `router.bias` only on producer 1. At 24 B pieces
     go in row segments, a fallback's joined in its staging."""
     fleet = _toy_fleet(
-        monkeypatch, owners={"router.bias": [1]}, buffer_bytes=buffer_bytes
+        monkeypatch,
+        owners={"router.bias": [1]},
+        buffer_bytes=buffer_bytes,
+        verify_checksums=verify_checksums,
     )
     _check_equals_cold_start(fleet, _toy_model, _TOY_SHAPES)
     buckets = fleet.engine._buckets
@@ -282,7 +292,8 @@ def test_toy_loaders_equal_cold_start(monkeypatch, buffer_bytes):
         assert all(st.tensor is None for b in buckets for _, st, _ in b.staged)
     # segments are cut to the largest regular bucket: the slot does not grow
     regular = [b.nbytes for b in buckets if not split & {n for n, _ in b.pieces}]
-    assert fleet.engine._slot_bytes == max(regular) <= buffer_bytes
+    trailer = TRAILER_BYTES if verify_checksums else 0
+    assert fleet.engine._slot_bytes - trailer == max(regular) <= buffer_bytes
 
 
 @pytest.mark.parametrize("tp_rank", [0, 1])
@@ -523,6 +534,63 @@ def test_a_failed_sync_leaves_no_partial_fallback(monkeypatch):
         fleet.engine.finish_weight_update()
     fleet.loopback.get = get
     _check_equals_cold_start(fleet, _toy_model, _TOY_SHAPES)
+
+
+# ------------------------------------------------------------ verification
+
+
+def _flip(target, sent):
+    target.copy_(sent)
+    target[3] ^= 1 << 7
+
+
+def _never_lands(target, sent):
+    """The read is reported complete, but the slot keeps its last bucket."""
+
+
+def _zeros(target, sent):
+    target.zero_()
+
+
+@pytest.mark.parametrize(
+    ("land", "match"),
+    [(_flip, "other bytes"), (_never_lands, "held"), (_zeros, "failed verification")],
+)
+@pytest.mark.parametrize("sync_idx", [0, 3])
+def test_a_pull_that_delivers_other_bytes_fails_a_verified_sync(
+    monkeypatch, land, match, sync_idx
+):
+    """One bad pull fails the sync with its bucket named; the next sync is
+    whole again."""
+    fleet = _toy_fleet(monkeypatch, verify_checksums=True)
+    if sync_idx:
+        fleet.sync(_checkpoint(_TOY_SHAPES, seed=2), sync_idx - 1)
+    get = fleet.loopback.get
+
+    def get_one_bad(handles, targets):
+        get(handles[1:], targets[1:])
+        land(targets[0], handles[0].sent)
+        fleet.loopback.get = get
+
+    fleet.loopback.get = get_one_bad
+    with pytest.raises(RuntimeError, match=match) as error:
+        fleet.sync(_checkpoint(_TOY_SHAPES, seed=3), sync_idx)
+    assert f"1 of {len(fleet.engine._buckets)} buckets" in str(error.value)
+    weights = _checkpoint(_TOY_SHAPES, seed=4)
+    fleet.sync(weights, sync_idx + 1)
+    expected = _state(_cold_start(_toy_model, weights))
+    for name, state in _state(fleet.engine.model).items():
+        assert torch.equal(
+            state[3].view(torch.uint8), expected[name][3].view(torch.uint8)
+        ), name
+
+
+@pytest.mark.parametrize("words", [2, (1 << 12) - 2, 3 * (1 << 12) + 6])
+def test_bucket_checksum_weighs_each_word_by_its_place(words):
+    g = torch.Generator().manual_seed(0)
+    w = torch.randint(-(1 << 62), 1 << 62, (words,), generator=g)
+    expected = sum((2 * i + 1) * v for i, v in enumerate(w.tolist())) % (1 << 64)
+    assert int(bucket_checksum(w.view(torch.uint8))) % (1 << 64) == expected
 
 
 # ------------------------------------------------------------ common

@@ -40,6 +40,8 @@ from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_NUM_BUFFERS,
     DEFAULT_STALL_TIMEOUT_S,
     PIECE_ALIGNMENT,
+    TRAILER_BYTES,
+    BucketId,
     FlatPiece,
     ServerAPI,
     ShardedRouter,
@@ -51,6 +53,7 @@ from vllm.distributed.weight_transfer.sharded_common import (
     meta_nbytes,
     piece_nbytes,
     validate_int,
+    write_trailer,
 )
 from vllm.distributed.weight_transfer.sharded_engine import (
     ShardedWeightTransferUpdateInfo,
@@ -86,6 +89,9 @@ class ShardedTrainerInitInfo:
     stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
     """Seconds without progress before a producer fails the sync; the first
     sync's planning on the workers counts too."""
+    verify_checksums: bool = False
+    """Send every bucket with a checksum and its identity, which the worker
+    checks: a pull that delivers other bytes fails the sync."""
 
     def __post_init__(self) -> None:
         validate_int("buffer_bytes", self.buffer_bytes, minimum=1)
@@ -246,7 +252,11 @@ class _TrainerServer(ServerAPI):
         bucket_bytes: int,
         stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S,
         workers_per_replica: int = 0,
+        rank: int = 0,
+        verify_checksums: bool = False,
     ) -> None:
+        self._rank = rank
+        self._trailer_bytes = TRAILER_BYTES if verify_checksums else 0
         self._device_index = torch.accelerator.current_device_index()
         self._served = {
             name: (getattr(torch, dtype), tuple(shape))
@@ -613,6 +623,7 @@ class _TrainerServer(ServerAPI):
                     )
                 self._check_first_pull(consumer_id, seq, sync_idx)
                 self._pulled.add((consumer_id, seq))
+            nbytes = spec.nbytes + self._trailer_bytes
             # the unit stays resident until every bucket reading it is packed
 
             def blocked() -> bool:
@@ -621,7 +632,7 @@ class _TrainerServer(ServerAPI):
                 block = self._shared.get(share)
                 if block is not None:
                     return block.flat is None  # another sharer is packing it
-                return self._carve(spec.nbytes) < 0
+                return self._carve(nbytes) < 0
 
             self._wait_for(
                 self._room,
@@ -636,9 +647,9 @@ class _TrainerServer(ServerAPI):
             ):
                 raise ValueError(f"pull for sync {sync_idx}, now {self._sync_idx}")
             if block is None:
-                offset = self._carve(spec.nbytes)
+                offset = self._carve(nbytes)
                 sharers = sum(self._share_key(c) == share[0] for c in self._live)
-                block = _Block(share, offset, spec.nbytes, sync_idx, pending=sharers)
+                block = _Block(share, offset, nbytes, sync_idx, pending=sharers)
                 self._shared[share] = self._holds[offset] = block
                 self._packed_count += 1
             block.pending -= 1
@@ -655,8 +666,9 @@ class _TrainerServer(ServerAPI):
             self._last_progress = time.monotonic()
         if flat is None:
             try:
+                bucket_id = (sync_idx, self._rank, *share)
                 flat = self._pack_bucket(
-                    sources, seq, spec, block.offset, tensors, gen, ready
+                    sources, bucket_id, spec, block.offset, tensors, gen, ready
                 )
             except BaseException:
                 with self._lock:  # drop the block; waiting sharers pack anew
@@ -711,17 +723,20 @@ class _TrainerServer(ServerAPI):
     def _pack_bucket(
         self,
         sources: dict[int, _Sources],
-        seq: int,
+        bucket_id: BucketId,
         spec: _ServedBucket,
         offset: int,
         tensors: dict[str, torch.Tensor],
         gen: int,
         ready: torch.cuda.Event | None,
     ) -> torch.Tensor:
-        """Pack bucket `seq` into its arena block with one fused copy per kind
-        of box (words, bytes, strided runs), and wait for the copies."""
+        """Pack a bucket into its arena block with one fused copy per kind of
+        box (words, bytes, strided runs), add its trailer if the sync is
+        verified, and wait for the copies."""
         assert self._arena is not None
-        flat = self._arena[offset : offset + spec.nbytes]
+        seq = bucket_id[-1]
+        served = self._arena[offset : offset + spec.nbytes + self._trailer_bytes]
+        flat = served[: spec.nbytes]
         if ready is not None:
             # on the host: a stream wait would make an import's free (which
             # syncs this stream) wait on the trainer's gather
@@ -750,10 +765,12 @@ class _TrainerServer(ServerAPI):
                         run.view(shape) if count == 1 else run.view(count, *shape)
                     )
                 torch._foreach_copy_(dsts, src.typed_srcs)
+            if self._trailer_bytes:
+                write_trailer(served, bucket_id)
             done = stream.record_event() if stream is not None else None
         if done is not None:
             done.synchronize()  # the transport sends the bucket on return
-        return flat
+        return served
 
     def _pack_stream(self, flat: torch.Tensor) -> torch.cuda.Stream | None:
         """The server's own stream on `flat`'s device; None for a CPU arena."""
@@ -1034,6 +1051,8 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
             bucket_bytes=ii.buffer_bytes,
             stall_timeout_s=ii.stall_timeout_s,
             workers_per_replica=ii.workers_per_replica,
+            rank=self.rank,
+            verify_checksums=ii.verify_checksums,
         )
 
     def get_worker_init_payload(self) -> dict:
@@ -1059,6 +1078,7 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
                 buffer_bytes=ii.buffer_bytes,
                 num_buffers=ii.num_buffers,
                 stall_timeout_s=ii.stall_timeout_s,
+                verify_checksums=ii.verify_checksums,
                 **self._reach(),
             )
         )

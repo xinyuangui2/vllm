@@ -17,6 +17,10 @@ import vllm.distributed.weight_transfer.sharded_trainer as shared_mod
 from tests.distributed.sharded_rdt_utils import make_server, patch_for_cpu
 from tests.distributed.test_weight_transfer import RecordingClient
 from vllm.distributed.weight_transfer import ParamMeta, WeightSource
+from vllm.distributed.weight_transfer.sharded_common import (
+    PIECE_ALIGNMENT,
+    TRAILER_BYTES,
+)
 from vllm.distributed.weight_transfer.sharded_rdt_trainer import (
     ShardedRDTTrainerInitInfo,
     ShardedRDTTrainerWeightTransferEngine,
@@ -182,7 +186,8 @@ def test_arena_covers_the_consumers_that_may_pull_from_the_rank(replicas):
         )._arena_bytes()
         for rank in (0, 1)
     ]
-    assert sizes == [(2 * 1 + 1) * 116, (2 * 2 + 1) * 116]
+    bucket = 100 + PIECE_ALIGNMENT + TRAILER_BYTES
+    assert sizes == [(2 * 1 + 1) * bucket, (2 * 2 + 1) * bucket]
 
 
 def test_worker_payload_survives_json():

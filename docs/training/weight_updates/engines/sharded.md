@@ -97,6 +97,12 @@ Each server has a thread that polls its agent for arriving messages, every 200 Â
 
 A pull the server cannot serve is answered with its error, and the worker's `update_weights` raises it. A worker also fails the sync when a pull is out and its server has been silent for `stall_timeout_s`. A sync that fails on one trainer rank fails on all of them: the rank's server tells every other server. A server stops with the trainer engine's `shutdown`.
 
+### Verifying the transfer
+
+A transport that reports a read as complete before the bytes have landed leaves old weights in the receive slot, and nothing else in the sync notices. With `verify_checksums=True` in the trainer init info, a server ends each packed bucket with a 48-byte trailer: a checksum of the bucket's bytes, and the sync, producer, worker and bucket it belongs to. The worker computes the checksum of what landed in its slot before it copies the bucket out, and compares both at the end of the sync. A mismatch fails `update_weights` with the buckets concerned; the model may then hold wrong weights, so sync it again before serving.
+
+The check covers a bucket from the server's arena to the worker's receive slot. It does not cover the gather and the pack before it, or the copy into the model after it. It reads each bucket once more on both GPUs, so use it to qualify a new fabric or driver, to debug a sync, or in CI.
+
 ## Inference Side
 
 === "sharded_rdt"
@@ -188,6 +194,7 @@ To adapt a trainer that is not a plain `nn.Module` (a Megatron export, a raw sha
 | `num_buffers` | 2 | Pulls each worker keeps in flight |
 | `gather_lookahead` | 2 | Units the gather loop runs ahead of the workers; at most `gather_lookahead + 1` units are resident on a trainer rank |
 | `stall_timeout_s` | 300.0 | Seconds without progress before the sync fails. A liveness backstop for a worker that dies mid-sync, not a latency target |
+| `verify_checksums` | `False` | Check every pull end to end; see [Verifying the transfer](#verifying-the-transfer) |
 
 **Several deployments.** Set `workers_per_replica` on the trainer. Each deployment then sets `replica_rank` (its index, from 0) and `num_replicas` in the init info it forwards to its workers. Two deployments with the same `replica_rank` fail the sync at their first repeated pull. The deployments must be identical (model, parallelism, `buffer_bytes`); a worker whose buckets differ from the same worker of another deployment is refused when it registers. They share the trainer's arena, so a deployment that runs ahead may wait for a slower one.
 

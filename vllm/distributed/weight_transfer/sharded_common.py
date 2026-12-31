@@ -83,6 +83,43 @@ def flat_view(flat: torch.Tensor, piece: FlatPiece) -> torch.Tensor:
     return flat[offset : offset + nbytes].view(dtype).view(shape)
 
 
+# After a bucket's bytes, when the trainer asks for `verify_checksums`: the
+# inverted checksum of the bytes, then the bucket's identity, as 8-byte words.
+BucketId = tuple[int, int, int, int]
+"""Which bucket a block holds: sync, producer, worker of its deployment, seq."""
+TRAILER_BYTES = round_up((1 + 4) * 8, PIECE_ALIGNMENT)
+
+
+def bucket_checksum(flat: torch.Tensor) -> torch.Tensor:
+    """The sum over the 8-byte words `w[i]` of `flat` of `(2 * i + 1) * w[i]`,
+    modulo 2**64, on `flat`'s device. The odd weights catch any one changed
+    word; a grid's row and column sums give it without a copy of `flat`."""
+    words, cols = flat.view(torch.int64), 1 << 12
+    whole = words.numel() // cols * cols
+    index = torch.arange(max(cols, whole // cols), device=flat.device)
+    grid, tail = words[:whole].view(-1, cols), words[whole:]
+    rows = (grid.sum(1) * index[: len(grid)]).sum() * 2 * cols
+    columns = (grid.sum(0) * (2 * index[:cols] + 1)).sum()
+    rest = (tail * (2 * (whole + index[: len(tail)]) + 1)).sum()
+    return rows + columns + rest
+
+
+def write_trailer(block: torch.Tensor, bucket_id: BucketId) -> None:
+    """Fill the trailer of `block`, whose bucket is already packed."""
+    trailer = block[-TRAILER_BYTES:].view(torch.int64)
+    # inverted, so that a slot of zeros never passes
+    trailer[0] = ~bucket_checksum(block[:-TRAILER_BYTES])
+    trailer[1:5] = torch.tensor(bucket_id, device=block.device)
+
+
+def read_trailer(block: torch.Tensor) -> torch.Tensor:
+    """The checksum of the bytes in `block`, then the checksum and the identity
+    its trailer names, in a tensor of its own on `block`'s device."""
+    trailer = block[-TRAILER_BYTES:].view(torch.int64)
+    checksum = bucket_checksum(block[:-TRAILER_BYTES])
+    return torch.cat((checksum[None], ~trailer[:1], trailer[1:5]))
+
+
 def gather_units(nbytes: Sequence[int], budget: int) -> list[int]:
     """The gather unit of each name: consecutive names, in order, of at most
     `budget` bytes together; a name larger than `budget` is a unit alone."""
@@ -221,7 +258,7 @@ def arena_bytes(*, buffer_bytes: int, num_buffers: int, num_consumers: int) -> i
     """The NIXL arena one producer registers: `num_buffers` buckets of at most
     `buffer_bytes` for each consumer that may pull from it, plus one of slack
     for a free still on its way and for fragmentation."""
-    bucket = buffer_bytes + PIECE_ALIGNMENT
+    bucket = buffer_bytes + PIECE_ALIGNMENT + TRAILER_BYTES
     return (num_buffers * max(1, num_consumers) + 1) * bucket
 
 

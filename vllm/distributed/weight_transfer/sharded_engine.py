@@ -35,6 +35,7 @@ from vllm.distributed.weight_transfer.sharded_common import (
     DEFAULT_NUM_BUFFERS,
     DEFAULT_STALL_TIMEOUT_S,
     PIECE_ALIGNMENT,
+    TRAILER_BYTES,
     Box,
     FlatPiece,
     ShardedRouter,
@@ -45,6 +46,7 @@ from vllm.distributed.weight_transfer.sharded_common import (
     gather_units,
     meta_nbytes,
     piece_nbytes,
+    read_trailer,
     validate_int,
 )
 from vllm.logger import init_logger
@@ -101,6 +103,10 @@ class ShardedWeightTransferInitInfo(WeightTransferInitInfo):
     stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
     """Seconds without a word from a source before a worker that waits on
     it fails the sync; the trainer's own value."""
+
+    verify_checksums: bool = False
+    """Whether every bucket carries a trailer to check; the trainer's own
+    value."""
 
 
 @dataclass
@@ -274,6 +280,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         self._buffer_bytes = DEFAULT_BUFFER_BYTES
         self._num_buffers = DEFAULT_NUM_BUFFERS
         self._num_producers = 0
+        self._worker = 0  # this worker's index in its deployment
+        self._trailer_bytes = 0
         # Built at the first start_weight_update after an init.
         self._planned = False
         self._buckets: list[_Bucket] = []
@@ -363,6 +371,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         self._buffer_bytes = init_info.buffer_bytes
         self._num_buffers = init_info.num_buffers
         self._num_producers = num_producers
+        self._worker = local
+        self._trailer_bytes = TRAILER_BYTES if init_info.verify_checksums else 0
         logger.info(
             "%s engine: consumer %d of %d, %d producers, %d names",
             self.backend_label,
@@ -542,7 +552,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         slot of the largest bucket (at most `buffer_bytes`). Each bucket
         lands at the start of a slot, so its targets and copy-out sources
         are views built here, once."""
-        self._slot_bytes = slot = max((b.nbytes for b in buckets), default=0)
+        slot = max((b.nbytes + self._trailer_bytes for b in buckets), default=0)
+        self._slot_bytes = slot
         if not slot:
             return
         # UCX's ROCm transports do not support `expandable_segments:True` yet,
@@ -561,7 +572,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         self._arena = arena
         for b in buckets:
             b.targets = [
-                arena[i * slot : i * slot + b.nbytes] for i in range(self._num_buffers)
+                arena[i * slot : i * slot + b.nbytes + self._trailer_bytes]
+                for i in range(self._num_buffers)
             ]
             b.srcs = [self._source_views(b, target) for target in b.targets]
 
@@ -570,7 +582,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         each as it lands.
 
         Raises:
-            RuntimeError: no plan (call `start_weight_update` first).
+            RuntimeError: no plan (call `start_weight_update` first), or a
+                bucket is not the one its producer packed.
 
         """
         from vllm.model_executor.model_loader.reload.direct import (
@@ -605,6 +618,9 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
                 handle = api.issue(bucket, sync_idx, bucket.targets[slot])
                 inflight[handle] = (bucket, slot)
 
+        # per checked bucket, what `read_trailer` found in its slot
+        checks: list[tuple[_Bucket, torch.Tensor]] = []
+
         # seconds spent waiting for producers, fetching, and applying
         spent = [0.0, 0.0, 0.0]
 
@@ -626,6 +642,8 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             refill()
             t2 = time.perf_counter()
             for bucket, slot in landed:
+                if self._trailer_bytes:
+                    checks.append((bucket, read_trailer(bucket.targets[slot])))
                 self._apply(bucket, slot)
                 if cuda:
                     copied[slot].record()
@@ -640,6 +658,7 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             ready = api.wait(list(inflight))
             spent[0] += time.perf_counter() - t0
             land(ready)
+        self._verify(checks, sync_idx)
         for name in self._written:  # for direct reload's completeness check
             mark_loaded(self.model, name)
         logger.info(
@@ -653,6 +672,33 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
             time.perf_counter() - t_start,
             *spent,
         )
+
+    def _verify(
+        self, checks: list[tuple[_Bucket, torch.Tensor]], sync_idx: int
+    ) -> None:
+        """Compare the sync's trailers with the buckets it pulled, in one
+        device read.
+
+        Raises:
+            RuntimeError: a slot held other bytes or another bucket.
+
+        """
+        if not checks:
+            return
+        found = torch.stack([check for _, check in checks]).tolist()
+        bad = []
+        for (bucket, _), (checksum, sent, *held) in zip(checks, found):
+            want = [sync_idx, bucket.producer, self._worker, bucket.seq]
+            if held != want:
+                bad.append(f"expected {want}, the slot held {held}")
+            elif checksum != sent:
+                bad.append(f"{want} arrived with other bytes than were packed")
+        if bad:
+            raise RuntimeError(
+                f"{self.backend_label}: {len(bad)} of {len(checks)} buckets of sync "
+                f"{sync_idx} failed verification, as [sync, producer, worker, "
+                f"seq]: {'; '.join(bad[:4])}"
+            )
 
     def _apply(self, bucket: _Bucket, slot: int) -> None:
         """Copy a bucket landed in receive slot `slot` into its destinations,
