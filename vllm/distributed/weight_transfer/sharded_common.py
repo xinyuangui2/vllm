@@ -93,8 +93,10 @@ TRAILER_BYTES = round_up((1 + 4) * 8, PIECE_ALIGNMENT)
 def bucket_checksum(flat: torch.Tensor) -> torch.Tensor:
     """The sum over the 8-byte words `w[i]` of `flat` of `(2 * i + 1) * w[i]`,
     modulo 2**64, on `flat`'s device. The odd weights catch any one changed
-    word; a grid's row and column sums give it without a copy of `flat`."""
-    words, cols = flat.view(torch.int64), 1 << 12
+    word. A grid's row and column sums give it with no temporary the size of
+    `flat`; few rows, since `sum(0)` of many takes a large scratch buffer."""
+    words = flat.view(torch.int64)
+    cols = max(1, words.numel() // 512)
     whole = words.numel() // cols * cols
     index = torch.arange(max(cols, whole // cols), device=flat.device)
     grid, tail = words[:whole].view(-1, cols), words[whole:]

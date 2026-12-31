@@ -585,7 +585,7 @@ def test_a_pull_that_delivers_other_bytes_fails_a_verified_sync(
         ), name
 
 
-@pytest.mark.parametrize("words", [2, (1 << 12) - 2, 3 * (1 << 12) + 6])
+@pytest.mark.parametrize("words", [2, 1022, (1 << 14) + 6])
 def test_bucket_checksum_weighs_each_word_by_its_place(words):
     g = torch.Generator().manual_seed(0)
     w = torch.randint(-(1 << 62), 1 << 62, (words,), generator=g)
