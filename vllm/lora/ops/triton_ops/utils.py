@@ -327,6 +327,28 @@ def get_lora_op_configs(
 FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS = 256
 
 
+def batch_invariant_moe_lora_config(op_type: str, rank: int) -> dict[str, int | None]:
+    """The expert LoRA kernel config of batch-invariant mode.
+
+    It depends on the slot rank only, never on the number of tokens: the block sizes
+    are compile-time constants of the kernels, so another size is another kernel.
+    """
+    config: dict[str, int | None] = {
+        "BLOCK_SIZE_M": 32,
+        "GROUP_SIZE_M": 1,
+        "SPLIT_K": 1,
+        "num_warps": 4,
+        "num_stages": 2,
+    }
+    if op_type.endswith("shrink"):
+        config["BLOCK_SIZE_N"] = max(16, min(64, next_power_of_2(rank)))
+        config["BLOCK_SIZE_K"] = 128
+    else:
+        config["BLOCK_SIZE_N"] = 128
+        config["BLOCK_SIZE_K"] = max(16, min(32, next_power_of_2(rank)))
+    return config
+
+
 def get_fused_moe_lora_two_kernel_config(
     op_type: str,
     num_tokens: int,

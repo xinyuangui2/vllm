@@ -10,6 +10,7 @@ from typing import Any, final
 
 import torch
 
+from vllm import envs
 from vllm.lora.layers import LoRAMapping
 from vllm.lora.ops.torch_ops import lora_grouped_linear as lora_grouped_linear_torch
 from vllm.lora.utils import get_captured_lora_counts
@@ -601,7 +602,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         )
         max_lora_rank = lora_a_stacked[0].shape[-2]
 
-        if use_tuned_config:
+        # The tuned configs change with the number of tokens.
+        if use_tuned_config and not envs.VLLM_BATCH_INVARIANT:
             shrink_config = get_lora_op_configs(
                 op_type="fused_moe_lora_w13_shrink",
                 max_loras=max_loras,
@@ -734,7 +736,8 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         )
         max_lora_rank = lora_a_stacked[0].shape[-2]
 
-        if use_tuned_config:
+        # The tuned configs change with the number of tokens.
+        if use_tuned_config and not envs.VLLM_BATCH_INVARIANT:
             shrink_config = get_lora_op_configs(
                 op_type="fused_moe_lora_w2_shrink",
                 max_loras=max_loras,

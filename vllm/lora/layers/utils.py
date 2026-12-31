@@ -112,9 +112,13 @@ def try_get_optimal_moe_lora_config(
 ) -> dict[str, int | None]:
     from vllm.lora.ops.triton_ops.utils import (
         FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS,
+        batch_invariant_moe_lora_config,
         get_fused_moe_lora_two_kernel_config,
+        is_batch_invariant,
     )
 
+    if is_batch_invariant:
+        return batch_invariant_moe_lora_config(op_type, rank)
     if M <= FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS:
         w13 = op_type.startswith("fused_moe_lora_w13")
         return dict(

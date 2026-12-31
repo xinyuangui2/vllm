@@ -24,6 +24,7 @@ from abc import abstractmethod
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import envs
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -271,8 +272,11 @@ class _TrtLlmLoRAExpertsBase(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         # ---- Base-model fast path ----
         # When no token in the batch selects a LoRA adapter, skip the LoRA machinery
         # and run the plain base MoE with do_finalize=True, which writes the finalized
-        # result straight into `output`.
-        if self._batch_has_no_lora(lora_context):
+        # result straight into `output`. Batch-invariant mode skips this path: a token
+        # without an adapter must get the same kernels whether or not another token of
+        # the batch has one.
+        no_lora = self._batch_has_no_lora(lora_context)
+        if no_lora and not envs.VLLM_BATCH_INVARIANT:
             self.invoke_routed_moe(
                 hidden_states=hidden_states,
                 w1=w1,
@@ -330,20 +334,21 @@ class _TrtLlmLoRAExpertsBase(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         # (gate=w1 first, up=w3 second), but FlashInfer's gemm1_lora_delta
         # expects [up, gate]; reversing the slices emits that order directly,
         # avoiding an out-of-place concat swap.
-        w13_meta = self.apply_w13_lora(
-            lora_context,
-            y=gemm1_lora_delta,
-            x=lora_x,
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-            expert_map=expert_map,
-            w1=w1_cfg,
-            w2=w2_cfg,
-            num_tokens=num_tokens,
-            top_k_num=top_k,
-            add_inputs=False,
-            swap_w13_slices=True,
-        )
+        if not no_lora:
+            w13_meta = self.apply_w13_lora(
+                lora_context,
+                y=gemm1_lora_delta,
+                x=lora_x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                expert_map=expert_map,
+                w1=w1_cfg,
+                w2=w2_cfg,
+                num_tokens=num_tokens,
+                top_k_num=top_k,
+                add_inputs=False,
+                swap_w13_slices=True,
+            )
         gemm1_lora_delta = self.prepare_gemm1_lora_delta(
             gemm1_lora_delta, lora_context, topk_ids
         )
@@ -368,14 +373,6 @@ class _TrtLlmLoRAExpertsBase(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         expert_weights = ret[1]
         expanded_idx_to_permuted_idx = ret[2]
         gemm1_act_permuted = ret[3]  # [max_padded, I], post-act
-        act = self._unpermute_activation(
-            gemm1_act_permuted,
-            expanded_idx_to_permuted_idx,
-            num_tokens,
-            top_k,
-            intermediate_size,
-        )  # (T*top_k, I) -- same layout as the triton path's intermediate_cache2
-
         (
             sorted_token_ids_lora,
             expert_ids_lora,
@@ -390,21 +387,29 @@ class _TrtLlmLoRAExpertsBase(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             dtype=output.dtype,
             device=output.device,
         )
-        self.apply_w2_lora(
-            lora_context,
-            y=w2_delta,
-            x=act,
-            topk_weights=topk_weights,
-            sorted_token_ids_lora=sorted_token_ids_lora,
-            expert_ids_lora=expert_ids_lora,
-            num_tokens_post_padded_lora=num_tokens_post_padded_lora,
-            token_lora_mapping=token_lora_mapping,
-            num_tokens=num_tokens,
-            w1=w1_cfg,
-            w2=w2_cfg,
-            top_k_num=top_k,
-            add_inputs=False,
-        )
+        if not no_lora:
+            act = self._unpermute_activation(
+                gemm1_act_permuted,
+                expanded_idx_to_permuted_idx,
+                num_tokens,
+                top_k,
+                intermediate_size,
+            )  # (T*top_k, I) -- same layout as the triton path's intermediate_cache2
+            self.apply_w2_lora(
+                lora_context,
+                y=w2_delta,
+                x=act,
+                topk_weights=topk_weights,
+                sorted_token_ids_lora=sorted_token_ids_lora,
+                expert_ids_lora=expert_ids_lora,
+                num_tokens_post_padded_lora=num_tokens_post_padded_lora,
+                token_lora_mapping=token_lora_mapping,
+                num_tokens=num_tokens,
+                w1=w1_cfg,
+                w2=w2_cfg,
+                top_k_num=top_k,
+                add_inputs=False,
+            )
         # ---- 4) Fused finalize: reduce the base path over top_k (with routing
         # weights) and add the already-weighted W2 delta, in a single kernel.
         # This replaces flashinfer's internal finalize launch plus a separate
@@ -514,6 +519,10 @@ class TrtLlmBf16LoRAExperts(_TrtLlmLoRAExpertsBase):
     """BF16 unquantized trtllm MoE + LoRA."""
 
     @staticmethod
+    def _supports_batch_invariance() -> bool:
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(weight_key, activation_key) -> bool:
         return weight_key is None and activation_key is None
 
@@ -550,6 +559,8 @@ class TrtLlmBf16LoRAExperts(_TrtLlmLoRAExpertsBase):
         # Without a delta (base path), run do_finalize=True and hand flashinfer
         # the caller's buffer via output= so it finalizes in place -- no copy.
         do_finalize = gemm1_lora_delta is None
+        # As in TrtLlmBf16Experts: one tuning size for every batch.
+        tune_args = {"tune_max_num_tokens": 16384} if envs.VLLM_BATCH_INVARIANT else {}
         ret = flashinfer.fused_moe.trtllm_bf16_routed_moe(
             topk_ids=topk_ids_and_weights,
             hidden_states=hidden_states,
@@ -567,6 +578,7 @@ class TrtLlmBf16LoRAExperts(_TrtLlmLoRAExpertsBase):
             routing_method_type=self.routing_method_type,
             do_finalize=do_finalize,
             output=output if do_finalize else None,
+            **tune_args,
         )
         if not do_finalize:
             # [gemm2_output, expert_weights, expanded_idx, gemm1_activation]
